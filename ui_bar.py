@@ -35,6 +35,7 @@ from tools import (
     speak,
     KNOWN_SITES,
     KNOWN_APPS,
+    open_anything_on_laptop,
     analyze_screen,
     take_screenshot,
     toggle_screen_recording,
@@ -83,7 +84,6 @@ SAMPLE_RATE = 16000
 MIC_GAIN = 2.4
 RMS_THRESHOLD = 260
 TRANSPARENT_KEY = "#010101"
-# Fastest low-latency model first for instant tool execution
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen")
 HISTORY_FILE = Path(__file__).resolve().parent / "chat_history.jsonl"
 
@@ -238,11 +238,28 @@ def _get_windows_clipboard() -> str:
         _user32.CloseClipboard()
 
 
+def clear_all_clipboard() -> str:
+    """Empties the Windows system clipboard and clears any saved clipboard notes."""
+    _saved_clipboard_notes.clear()
+    if _user32.OpenClipboard(0):
+        try:
+            _user32.EmptyClipboard()
+        finally:
+            _user32.CloseClipboard()
+    try:
+        clear_clipboard()
+    except Exception:
+        pass
+    return "Clipboard cleared."
+
+
 def copy_or_paste_text(action: str, text: str = "", target_app: str = "") -> str:
-    """Copies selected screen text or specific lines to the clipboard, or pastes them into the active screen or a target window.
-    action: 'copy_selection' (presses Ctrl+C and stores text), 'copy_text' (copies provided `text` to clipboard),
-    'paste' (focuses optional `target_app` and pastes via Ctrl+V), or 'read_clipboard'."""
+    """Copies selected screen text or specific lines to the clipboard, pastes them, clears, or reads the clipboard.
+    action: 'copy_selection', 'copy_text', 'paste', 'read_clipboard', or 'clear'."""
     act = (action or "").lower().strip()
+    if act in ("clear", "empty", "wipe"):
+        return clear_all_clipboard()
+
     if act == "copy_selection":
         press_keyboard_shortcut("ctrl+c")
         time.sleep(0.2)
@@ -270,6 +287,8 @@ def copy_or_paste_text(action: str, text: str = "", target_app: str = "") -> str
             time.sleep(0.08)
         if not _get_windows_clipboard() and _saved_clipboard_notes:
             _set_windows_clipboard(_saved_clipboard_notes[-1])
+        if not _get_windows_clipboard():
+            return "Clipboard is empty — nothing to paste."
         press_keyboard_shortcut("ctrl+v")
         return f"Pasted into {target_app}." if target_app else "Pasted clipboard content."
 
@@ -371,8 +390,10 @@ Current time: {now_str}. Screen: {screen_w}x{screen_h}.
 
 RULES:
 - Be concise and execute tools immediately.
+- Universal App/Folder Launcher: Use `open_anything_on_laptop` to open ANY installed app (Start Menu or Microsoft Store/UWP), folder, file, or Windows setting across the laptop.
 - Multi-step & ordering: If the user says "open X before that close Y", call `close Y` FIRST and `open X` SECOND in the same turn.
 - Desktop 2 (background): Use `open_app_in_background` to run on Desktop 2; `read_or_copy_from_background` to read/copy lines from Desktop 2 without switching away from Desktop 1; `bring_background_app_to_screen` to show; `switch_virtual_desktop(1)` to return without closing; `close_background_work_and_return` only when asked to close.
+- Clipboard: Use `copy_or_paste_text` (`copy_selection`, `copy_text`, `paste`, `read_clipboard`, `clear`) or `clear_all_clipboard` to empty the clipboard.
 - Screen & Cursor: Use `analyze_screen` to locate UI elements in `0..{screen_w}` x `0..{screen_h}`, then `cursor_action`, `type_text_on_screen`, or `press_keyboard_shortcut`.
 - Confirmations: Ask before deleting files, uninstalling apps, or trashing emails; summarize inbox count before reading full emails.
 """
@@ -382,7 +403,9 @@ ALL_TOOLS = [
     get_current_ist_time,
     get_command_history,
     delete_command_history,
+    clear_all_clipboard,
     copy_or_paste_text,
+    open_anything_on_laptop,
     cursor_action,
     clock_widget.manage_timer,
     clock_widget.manage_stopwatch,
@@ -398,7 +421,6 @@ ALL_TOOLS = [
     analyze_screen,
     take_screenshot,
     toggle_screen_recording,
-    clear_clipboard,
     list_open_windows,
     snap_window,
     split_screen_windows,
@@ -432,8 +454,8 @@ ALL_TOOLS = [
 ]
 
 _MULTI_STEP_RE = re.compile(
-    r"\b(?:before\s+that|after\s+that|and\s+then|then\s+(?:open|close|copy|paste|click|type|move|show|go|switch|play|search|send)|"
-    r"first\s+.+?\s+then|also\s+(?:open|close|copy|paste|click|type|move|show|go|switch))\b",
+    r"\b(?:before\s+that|after\s+that|and\s+then|then\s+(?:open|close|copy|paste|clear|click|type|move|show|go|switch|play|search|send)|"
+    r"first\s+.+?\s+then|also\s+(?:open|close|copy|paste|clear|click|type|move|show|go|switch))\b",
     re.IGNORECASE,
 )
 
@@ -450,7 +472,6 @@ class CharanGlowingOrb:
         self.orb_size = 96
         self.bar_width = 390
         self.input_open = False
-        # Start directly in continuous hands-free mode so you never need to repeat the wake word
         self.mic_muted = False
         self.continuous_listen = True
         self.state = "continuous"
@@ -896,7 +917,6 @@ class CharanGlowingOrb:
         if p.startswith(("open chrome tabs (", "currently open windows (")):
             return None
 
-        # Multi-step / chronological commands go straight to Gemini's planner
         if _MULTI_STEP_RE.search(p):
             return None
 
@@ -909,12 +929,16 @@ class CharanGlowingOrb:
                 now_ist = _now_ist()
                 return f"Today is {now_ist.strftime('%A, %B %d, %Y')}."
 
-        # 2. Background Virtual Desktop (Desktop 2) — checked before generic copy/paste
+        # 2. Clear Clipboard (empties Windows system clipboard + saved clipboard notes)
+        if re.search(r"\b(clear|empty|wipe|reset|delete|erase)\s+(?:the\s+|my\s+)?clipboard\b", p):
+            return clear_all_clipboard()
+
+        # 3. Background Virtual Desktop (Desktop 2)
         bg_reply = background_desktop.try_fast_path(prompt)
         if bg_reply:
             return bg_reply
 
-        # 3. Cross-space Copy & Paste fast-paths
+        # 4. Cross-space Copy & Paste fast-paths
         if re.match(r"^(?:copy\s+(?:this|that|selected(?:\s+text)?|selection))$", p):
             return copy_or_paste_text("copy_selection")
         if re.search(r"\bcopy\b.*\b(?:showing\s+on|from|on)\s+(?:my\s+|the\s+)?screen\b", p):
@@ -941,19 +965,19 @@ class CharanGlowingOrb:
         if re.match(r"^paste(?:\s+(?:it|that|this|here|there))?$", p):
             return copy_or_paste_text("paste")
 
-        # 4. Delete / Clear Command History
+        # 5. Delete / Clear Command History
         if re.search(r"\b(clear|delete|wipe|erase|remove)\b.*\b(all\s+)?(?:command\s+|chat\s+)?history\b", p):
             mode = "all" if re.search(r"\b(all|everything|clear|wipe)\b", p) else "last"
             msg = delete_command_history(mode)
             self.root.after(0, self._refresh_history_viewer)
             return msg
 
-        # 5. Standalone Timer, Stopwatch & Alarm Clock
+        # 6. Standalone Timer, Stopwatch & Alarm Clock
         clock_reply = clock_widget.try_fast_path(prompt)
         if clock_reply:
             return clock_reply
 
-        # 6. Direct MS Office & Gmail fast-paths
+        # 7. Direct MS Office & Gmail fast-paths
         if re.search(r"\bopen\s+(?:ms\s+|microsoft\s+)?word(?:\s+document)?\b", p):
             return open_application("winword")
         if re.search(r"\bopen\s+(?:ms\s+|microsoft\s+)?excel\b", p):
@@ -963,7 +987,7 @@ class CharanGlowingOrb:
         if re.search(r"\bopen\s+(?:my\s+)?(?:g?mail|inbox)\b", p):
             return open_website("gmail")
 
-        # 7. Open History Popup Window
+        # 8. Open History Popup Window
         if re.search(r"\b(open|show|view)\s+(?:command\s+|chat\s+)?history\b", p):
             self.root.after(0, self._open_history_viewer)
             recent = _load_recent_history(limit=3)
@@ -971,14 +995,14 @@ class CharanGlowingOrb:
                 return "Opened history window. No saved commands yet."
             return f"Opened history window. Last command was '{recent[-1]['user']}'."
 
-        # 8. Repeat / Read Last Response
+        # 9. Repeat / Read Last Response
         if re.search(r"\b(what\s+did\s+you\s+(?:just\s+)?say|repeat\s+(?:that|last)|last\s+response)\b", p):
             recent = _load_recent_history(limit=1)
             if recent:
                 return f"Last time you asked '{recent[-1]['user']}', and I replied: {recent[-1]['assistant']}"
             return "I haven't answered any saved commands yet."
 
-        # 9. Screenshot & Screen Recording
+        # 10. Screenshot & Screen Recording
         if re.search(r"\b(take\s+(?:a\s+)?screenshot|take\s+screen\s*shot|capture\s+screen)\b", p):
             self.root.after(0, self.toast.withdraw)
             time.sleep(0.12)
@@ -986,9 +1010,7 @@ class CharanGlowingOrb:
         if re.search(r"\b(screen\s*record|record\s+(?:my\s+)?screen|stop\s+recording)\b", p):
             return toggle_screen_recording(p)
 
-        # 10. Clipboard Clear & Window Snapping
-        if re.search(r"\b(clear|empty|wipe)\s+(?:the\s+)?clipboard\b", p):
-            return clear_clipboard()
+        # 11. Window Snapping & Split Screen
         split_match = re.search(r"\bsplit\s+(?:screen\s+)?(?:between\s+|with\s+)?(.+?)\s+(?:and|&)\s+(.+)$", p)
         if split_match:
             return split_screen_windows(split_match.group(1).strip(), split_match.group(2).strip())
@@ -996,7 +1018,7 @@ class CharanGlowingOrb:
         if snap_match:
             return snap_window(snap_match.group(2), (snap_match.group(1) or "").strip())
 
-        # 11. Windows List / Close All / Wi-Fi / Updates
+        # 12. Windows List / Close All / Wi-Fi / Updates
         if re.search(r"\b(what|which|list|show|tell|say)\b.*\bwindows?\b", p):
             return list_open_windows()
         if re.search(r"\bclose\s+all\s+(?:open\s+)?windows\b", p):
@@ -1009,11 +1031,11 @@ class CharanGlowingOrb:
         if re.search(r"\b(check\s+(?:for\s+)?windows\s+updates?|windows\s+update)\b", p):
             return check_windows_updates()
 
-        # 12. Screen Reading / Vision
+        # 13. Screen Reading / Vision
         if re.search(r"\b(read|see|look at|explain|summarize|what'?s on|what is on)\b.*\b(screen|display|this page|error|window)\b", p) or p in ("read screen", "can you read screen", "read my screen"):
             return self._capture_and_read_screen(prompt)
 
-        # 13. Media playback controls
+        # 14. Media playback controls
         if re.search(r"\b(stop|pause|pasue)\b", p) and (len(p.split()) <= 2 or re.search(r"\b(song|music|video|youtube|playing|it)\b", p)):
             return control_media_playback("pause")
         if re.search(r"\b(resume|continue|unpause)\b", p):
@@ -1023,20 +1045,20 @@ class CharanGlowingOrb:
         if re.search(r"\b(previous|prev)\b.*\b(song|video|track)\b", p):
             return control_media_playback("previous")
 
-        # 14. Offline System Health & Power Controls
+        # 15. Offline System Health & Power Controls
         if re.search(r"\b(ram|memory|heat|temp|temperature|cpu|storage|disk|space|running apps|open apps|system status|health)\b", p):
             return get_system_health(p)
         if re.search(r"\b(shutdown|shut down|power off|restart|reboot|change user|switch user|sign out|lock laptop|lock screen)\b", p):
             return system_power_action(p)
 
-        # 15. Chrome Tabs & Local File Browser
+        # 16. Chrome Tabs & Local File Browser
         if re.search(r"\b(what|which|list|show|tell|say)\b.*\btabs?\b", p):
             return list_browser_tabs("chrome")
         file_match = re.match(r"^(?:open\s+file|find\s+file|find|search\s+file)\s+(.+)$", p)
         if file_match:
-            return find_and_open_file(file_match.group(1))
+            return open_anything_on_laptop(file_match.group(1))
 
-        # 16. Window & Browser Tab Controls
+        # 17. Window & Browser Tab Controls
         win_match = re.match(r"^(minimise|minimize|collapse|hide|maximise|maximize|expand|restore|close|exit|quit)\s+(?:the\s+)?(.+)$", p)
         if win_match:
             return control_window(win_match.group(2).strip(), win_match.group(1))
@@ -1046,22 +1068,22 @@ class CharanGlowingOrb:
         if tab_match:
             return open_new_browser_tab(tab_match.group(1) or "")
 
-        # 17. Play on YouTube
+        # 18. Play on YouTube
         play_yt_match = re.match(r"^play\s+(.+?)(?:\s+(?:on|in)\s+youtube)?$", p)
         if play_yt_match and play_yt_match.group(1).strip() not in KNOWN_APPS:
             return play_on_youtube(play_yt_match.group(1))
 
-        # 18. Open Website, UWP App, or Desktop App
+        # 19. Open ANY Website, App (Desktop or Microsoft Store), Folder, or File
         open_match = re.match(r"^open\s+(?:the\s+)?(.+)$", p)
         if open_match and ":" not in p and "tab" not in p:
             target = open_match.group(1).strip()
-            if target in KNOWN_SITES or ("." in target and " " not in target):
+            if target in KNOWN_SITES or ("." in target and " " not in target and not os.path.exists(target)):
                 return open_website(target)
             if target in KNOWN_APPS:
                 return open_application(target)
-            return find_and_open_file(target)
+            return open_anything_on_laptop(target)
 
-        # 19. Type text
+        # 20. Type text
         type_match = re.match(r"^type\s+(.+)$", prompt.strip(), re.IGNORECASE)
         if type_match:
             return type_text_on_screen(type_match.group(1))
@@ -1184,7 +1206,6 @@ class CharanGlowingOrb:
                         elif heard_speech:
                             chunks.append(boosted)
                             silent_blocks += 1
-                            # 4 blocks * 0.20s = 0.8s pause cutoff for fast response
                             if silent_blocks >= 4 or len(chunks) >= max_blocks:
                                 full_audio = np.concatenate(chunks, axis=0)
                                 chunks.clear()
@@ -1229,7 +1250,6 @@ class CharanGlowingOrb:
             if self.last_spoken_text and len(heard) >= 6 and heard in self.last_spoken_text:
                 return
 
-            # 1. If resting/muted, wake on "<wake> listen/reason" or "<wake> exit"
             if self.mic_muted:
                 for wake in WAKE_WORDS:
                     if wake in heard:
@@ -1241,7 +1261,6 @@ class CharanGlowingOrb:
                         return
                 return
 
-            # 2. Continuous Hands-Free Mode (default): strips optional wake word and runs immediately
             if self.continuous_listen:
                 cleaned = heard
                 for wake in WAKE_WORDS:
@@ -1257,7 +1276,6 @@ class CharanGlowingOrb:
                     self._execute_prompt(cleaned)
                 return
 
-            # 3. Wake-Word Mode fallback
             if time.time() < self.awaiting_followup_until and len(heard.split()) >= 1:
                 self.awaiting_followup_until = 0.0
                 self._execute_prompt(heard)
