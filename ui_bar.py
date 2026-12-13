@@ -69,22 +69,40 @@ from office_workspace import (
     manage_google_workspace,
 )
 import clock_widget
+import background_desktop
 
 WAKE_WORDS = [
     "hey charan", "ok charan", "hi charan", "charan",
     "hey sharan", "ok sharan", "hi sharan", "sharan",
     "hey karan", "karan", "saran", "charon",
     "assistant", "jarvis",
+    "hey sharon", "sharon", "cheran", "chiran", "kiran",
 ]
 SAMPLE_RATE = 16000
 MIC_GAIN = 2.4
-RMS_THRESHOLD = 260
+RMS_THRESHOLD = 260        # reference level; the real threshold now adapts to your room noise
+RMS_MIN_THRESHOLD = 90     # never go below this (avoids reacting to pure hiss)
+_mic_env = os.environ.get("CHARAN_MIC_DEVICE", "").strip()
+MIC_DEVICE = int(_mic_env) if _mic_env.isdigit() else (_mic_env or None)   # set CHARAN_MIC_DEVICE in .env
+VOICE_DEBUG = os.environ.get("CHARAN_VOICE_DEBUG", "1") != "0"             # show "Heard: ..." hints
+VOICE_LOG = Path(__file__).resolve().parent / "voice_debug.log"
 TRANSPARENT_KEY = "#010101"
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen")
 HISTORY_FILE = Path(__file__).resolve().parent / "chat_history.jsonl"
 
 api_key = os.environ.get("GEMINI_API_KEY")
 client = genai.Client(api_key=api_key) if api_key else None
+
+
+def _voice_log(msg: str):
+    """Writes voice/mic events to voice_debug.log (pythonw has no console, so print() is invisible)."""
+    try:
+        if VOICE_LOG.exists() and VOICE_LOG.stat().st_size > 400_000:
+            VOICE_LOG.write_text("", encoding="utf-8")
+        with open(VOICE_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
+    except Exception:
+        pass
 
 
 _HISTORY_LOCK = threading.Lock()
@@ -256,6 +274,7 @@ You are Charan, a conversational Windows 11 personal assistant for Charan Sri Sa
 - Use `analyze_screen` when asked about what is visible on the screen.
 - Use `get_command_history` whenever the user asks about previous commands they ran, what you said earlier, or past actions.
 - For timers, stopwatches and alarms ALWAYS use `manage_timer`, `manage_stopwatch`, `manage_alarm` and `control_clock_widget` (convert minutes/hours to seconds for timers). Never use any other reminder tool for these.
+- When the user wants something opened "in the background" or "on desktop 2", use `open_app_in_background`; use `bring_background_app_to_screen` when they ask to see it, `send_app_to_background` to hide an app, `list_background_apps` to say what is running there.
 - Use `delete_command_history` to delete saved command history (scope "last" or "all"); ask the user to confirm first before scope "all".
 - Keep replies natural, concise, and easy to listen to.
 """
@@ -301,6 +320,11 @@ ALL_TOOLS = [
     clock_widget.manage_stopwatch,
     clock_widget.manage_alarm,
     clock_widget.control_clock_widget,
+    background_desktop.open_app_in_background,
+    background_desktop.bring_background_app_to_screen,
+    background_desktop.send_app_to_background,
+    background_desktop.list_background_apps,
+    background_desktop.switch_virtual_desktop,
 ]
 
 
@@ -347,6 +371,8 @@ class CharanGlowingOrb:
         global _ORB
         _ORB = self
         self.clock = clock_widget.init(self.root, speak_fn=speak, notify_fn=self._notify)
+        self._voice_alert_times = {}
+        self._setup_hotkey()
 
         threading.Thread(target=self._background_voice_listener, daemon=True).start()
         self._animate_ring()
@@ -771,6 +797,11 @@ class CharanGlowingOrb:
         if clock_reply:
             return clock_reply
 
+        # Background virtual desktop (open / show / send apps on Desktop 2)
+        bg_reply = background_desktop.try_fast_path(prompt)
+        if bg_reply:
+            return bg_reply
+
         # Open History Popup Window
         if re.search(r"\b(open|show|view)\s+(?:command\s+|chat\s+)?history\b", p):
             self.root.after(0, self._open_history_viewer)
@@ -965,15 +996,49 @@ class CharanGlowingOrb:
             if not self.is_speaking:
                 self.state = "muted" if self.mic_muted else "listening"
 
+    # ------------------------------------------------------------------ voice helpers
+    def _voice_alert(self, text: str, key: str = "", every: float = 30.0):
+        """Shows a throttled toast so mic/speech problems are visible even under pythonw."""
+        now = time.time()
+        if now - self._voice_alert_times.get(key, 0.0) < every:
+            return
+        self._voice_alert_times[key] = now
+        self._notify(text, speak_aloud=False)
+
+    def _setup_hotkey(self):
+        """Ctrl+Alt+Space = push-to-talk: the next thing you say runs without needing 'Hey Charan'."""
+        try:
+            import keyboard
+            keyboard.add_hotkey("ctrl+alt+space", self._hotkey_listen)
+            _voice_log("Push-to-talk hotkey registered: Ctrl+Alt+Space")
+        except ImportError:
+            _voice_log("Hotkey not available: pip install keyboard")
+        except Exception as e:
+            _voice_log(f"Hotkey error: {e!r}")
+
+    def _hotkey_listen(self):
+        self.mic_muted = False
+        self.wake_armed_until = time.time() + 12.0
+        self.state = "active"
+        self.root.after(0, lambda: self._notify("Listening... speak now.", speak_aloud=False))
+
+    # ------------------------------------------------------------------ microphone loop
     def _background_voice_listener(self):
         recognizer = sr.Recognizer()
         block_duration = 0.20
         block_size = int(SAMPLE_RATE * block_duration)
         pre_roll = deque(maxlen=4)
+        noise_floor = None
+        last_status = 0.0
+        last_error = ""
 
         while True:
             try:
-                with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=block_size) as stream:
+                with sd.InputStream(
+                    samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=block_size, device=MIC_DEVICE
+                ) as stream:
+                    _voice_log(f"Microphone opened (device={MIC_DEVICE if MIC_DEVICE is not None else 'default'})")
+                    last_error = ""
                     chunks = []
                     heard_speech = False
                     silent_blocks = 0
@@ -992,7 +1057,20 @@ class CharanGlowingOrb:
                         boosted = np.clip(data.astype(np.float32) * MIC_GAIN, -32768, 32767).astype(np.int16)
                         rms = float(np.sqrt(np.mean(boosted.astype(np.float32) ** 2)))
 
-                        if rms > RMS_THRESHOLD:
+                        # adaptive threshold: follows the room's background noise level
+                        if not heard_speech:
+                            if noise_floor is None:
+                                noise_floor = rms
+                            else:
+                                noise_floor = 0.97 * noise_floor + 0.03 * min(rms, noise_floor * 3 + 40)
+                        threshold = min(max(RMS_MIN_THRESHOLD, noise_floor * 2.6 + 30), RMS_THRESHOLD * 2)
+
+                        now = time.time()
+                        if now - last_status > 60:
+                            last_status = now
+                            _voice_log(f"mic status: rms={int(rms)} noise={int(noise_floor)} threshold={int(threshold)}")
+
+                        if rms > threshold:
                             if not heard_speech:
                                 heard_speech = True
                                 chunks.extend(pre_roll)
@@ -1010,6 +1088,7 @@ class CharanGlowingOrb:
                                 silent_blocks = 0
                                 if not self.is_speaking and not self.mic_muted:
                                     self.state = "listening"
+                                _voice_log(f"captured {len(full_audio) / SAMPLE_RATE:.1f}s of speech, sending to recognizer")
                                 threading.Thread(
                                     target=self._transcribe_and_dispatch,
                                     args=(recognizer, full_audio),
@@ -1018,8 +1097,12 @@ class CharanGlowingOrb:
                         else:
                             pre_roll.append(boosted)
             except Exception as e:
-                print(f"[MIC STREAM ERROR] {e}")
-                time.sleep(0.5)
+                msg = f"{type(e).__name__}: {e}"
+                _voice_log(f"MIC STREAM ERROR: {msg}")
+                if msg != last_error:
+                    last_error = msg
+                    self._voice_alert(f"Microphone problem: {msg[:110]}", key="mic", every=30)
+                time.sleep(2.0)
 
     def _transcribe_and_dispatch(self, recognizer: sr.Recognizer, full_audio: np.ndarray):
         """Transcribes captured audio in a separate thread so the mic never stops listening."""
@@ -1035,7 +1118,18 @@ class CharanGlowingOrb:
             with sr.AudioFile(wav_buffer) as source:
                 audio = recognizer.record(source)
 
-            heard = recognizer.recognize_google(audio, language="en-IN").lower().strip()
+            try:
+                heard = recognizer.recognize_google(audio, language="en-IN").lower().strip()
+            except sr.UnknownValueError:
+                _voice_log("speech detected but not understood")
+                return
+            except sr.RequestError as e:
+                _voice_log(f"SPEECH SERVICE ERROR: {e}")
+                self._voice_alert("Can't reach the speech service. Check your internet - text commands still work.",
+                                  key="stt", every=60)
+                return
+
+            _voice_log(f"HEARD: {heard}")
             print(f"[HEARD] {heard}")
 
             if "welcome back" in heard or "systems online" in heard:
@@ -1066,9 +1160,14 @@ class CharanGlowingOrb:
                         self.wake_armed_until = time.time() + 6.0
                         self.state = "active"
                     break
-        except sr.UnknownValueError:
-            pass
+            else:
+                if VOICE_DEBUG:
+                    self._voice_alert(
+                        f'Heard: "{heard[:70]}" - start with "Hey Charan" (or press Ctrl+Alt+Space).',
+                        key="nowake", every=8,
+                    )
         except Exception as e:
+            _voice_log(f"transcribe error: {e!r}")
             print(f"[STT ERROR] {e}")
 
     def _quit_app(self):
