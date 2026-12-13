@@ -7,3 +7,5 @@ token.json
 chat_history.jsonl
 alarms.json
 *.pyc
+
+*.log

@@ -3,17 +3,10 @@ clock_widget.py - Charan's Timer, Stopwatch and Alarm Clock subsystem.
 
 * One dark-slate floating widget (#0F172A / #38BDF8) with Timer, Stopwatch and Alarm Clock tabs.
 * Minimize (—) collapses it into a tiny always-on-top "pill" showing the live countdown /
-  stopwatch time. Click the pill to expand it again. Closing (✕) while something is running
-  also collapses to the pill so a running timer is never lost.
+  stopwatch time. Click the pill to expand it again.
+* Automatically closes the clock window/pill once a timer finishes & is dismissed, an alarm is
+  dismissed, or the stopwatch is stopped/reset (whenever nothing else is actively running).
 * Alarms persist in alarms.json (next to this file) and survive restarts.
-* Everything works offline. Voice/text commands are handled by `try_fast_path()`;
-  Gemini gets the four tool functions at the bottom (manage_timer, manage_stopwatch,
-  manage_alarm, control_clock_widget).
-
-Integration (done once, from ui_bar.py):
-    import clock_widget
-    clock_widget.init(root, speak_fn=speak, notify_fn=self._notify)
-    reply = clock_widget.try_fast_path(prompt)      # returns None if not a clock command
 """
 
 import json
@@ -29,7 +22,7 @@ from pathlib import Path
 
 try:
     import winsound
-except ImportError:  # non-Windows (only for testing)
+except ImportError:
     winsound = None
 
 ALARMS_FILE = Path(__file__).resolve().parent / "alarms.json"
@@ -45,24 +38,22 @@ WARN = "#F59E0B"
 
 SNOOZE_SECONDS = 5 * 60
 RING_AUTOSTOP_MS = 2 * 60 * 1000
-ALARM_GRACE = timedelta(minutes=10)  # still ring if the PC was asleep at the exact minute
+ALARM_GRACE = timedelta(minutes=10)
 
 
-# --------------------------------------------------------------------------------------
-# Parsing helpers (pure functions - easy to test, no Tk needed)
-# --------------------------------------------------------------------------------------
 _UNITS = {
     "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
     "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
     "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
     "nineteen": 19,
 }
-_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
-         "eighty": 80, "ninety": 90}
+_TENS = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
+    "eighty": 80, "ninety": 90,
+}
 
 
 def _normalize_numbers(text: str) -> str:
-    """'twenty five minutes' -> '25 minutes', 'six thirty' -> '6 30'."""
     words = text.split()
     out, i = [], 0
     while i < len(words):
@@ -113,14 +104,15 @@ def say_duration(seconds: float) -> str:
 
 
 def parse_duration(text: str):
-    """'10 minutes', '1 hour 30 minutes', 'half an hour', '90 sec', '01:30:00' -> seconds (int) or None."""
     t = _normalize_numbers(text.lower())
-    t = re.sub(r"\bminuites?\b", "minutes", t)  # common speech-to-text misspelling
+    t = re.sub(r"\bminuites?\b", "minutes", t)
     t = re.sub(r"\bhalf an? hour\b", "30 minutes", t)
     t = re.sub(r"\ban? hour and a half\b", "90 minutes", t)
     t = re.sub(
         r"\b(\d+(?:\.\d+)?) and a half (hours?|hrs?|minutes?|mins?)\b",
-        lambda m: f"{float(m.group(1)) + 0.5} {m.group(2)}", t)
+        lambda m: f"{float(m.group(1)) + 0.5} {m.group(2)}",
+        t,
+    )
     t = re.sub(r"\ban?\s+(?=(?:hours?|hrs?|minutes?|mins?|seconds?|secs?)\b)", "1 ", t)
 
     total, found = 0.0, False
@@ -140,7 +132,6 @@ def parse_duration(text: str):
 
 
 def parse_hms_entry(text: str):
-    """Timer entry box: 'HH:MM:SS', 'MM:SS' or just minutes -> seconds, or None."""
     parts = text.strip().split(":")
     if not parts or any(not p.strip().isdigit() for p in parts) or len(parts) > 3:
         return None
@@ -155,10 +146,6 @@ def parse_hms_entry(text: str):
 
 
 def parse_clock_time(text: str):
-    """
-    Extracts a time of day. Returns (hour, minute, definite, matched_text) or None.
-    `definite` is False when AM/PM was not given and the hour is 1-12 (ambiguous).
-    """
     t = _normalize_numbers(text.lower())
     t = re.sub(r"\b([ap])\.?\s?m\.?(?=\W|$)", r"\1m", t)
     t = t.replace("o'clock", "").replace("oclock", "")
@@ -207,7 +194,6 @@ def parse_clock_time(text: str):
 
 
 def resolve_alarm_time(hour: int, minute: int, definite: bool, now: datetime = None):
-    """If AM/PM is unknown, pick whichever occurrence comes next."""
     now = now or datetime.now()
     if definite:
         return hour, minute
@@ -223,9 +209,6 @@ def resolve_alarm_time(hour: int, minute: int, definite: bool, now: datetime = N
     return best, minute
 
 
-# --------------------------------------------------------------------------------------
-# Manager (all Tk work happens on the Tk main thread)
-# --------------------------------------------------------------------------------------
 class ClockManager:
     def __init__(self, root, speak_fn=None, notify_fn=None):
         self.root = root
@@ -244,7 +227,7 @@ class ClockManager:
         self.sw_running = False
         self.sw_accum = 0.0
         self.sw_start = 0.0
-        self.laps = []  # (lap_seconds, total_seconds)
+        self.laps = []
 
         # alarms
         self.alarms = []
@@ -267,9 +250,7 @@ class ClockManager:
         self._build_pill()
         self._tick()
 
-    # ------------------------------------------------------------------ thread bridge
     def _call(self, fn, *args, **kwargs):
-        """Run fn on the Tk main thread and return its result (safe to call from any thread)."""
         if threading.current_thread() is threading.main_thread():
             return fn(*args, **kwargs)
         box, done = {}, threading.Event()
@@ -277,7 +258,7 @@ class ClockManager:
         def run():
             try:
                 box["v"] = fn(*args, **kwargs)
-            except Exception as e:  # never let the UI thread die
+            except Exception as e:
                 box["v"] = f"Clock error: {e}"
             finally:
                 done.set()
@@ -322,9 +303,11 @@ class ClockManager:
 
     # ------------------------------------------------------------------ window construction
     def _btn(self, parent, text, cmd, bg=PANEL, fg=TEXT, padx=12):
-        return tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=ACCENT,
-                         activeforeground=BG, relief="flat", bd=0, font=("Segoe UI", 9, "bold"),
-                         padx=padx, pady=5, cursor="hand2")
+        return tk.Button(
+            parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=ACCENT,
+            activeforeground=BG, relief="flat", bd=0, font=("Segoe UI", 9, "bold"),
+            padx=padx, pady=5, cursor="hand2",
+        )
 
     def _build_window(self):
         self.win_w, self.win_h = 360, 470
@@ -337,7 +320,6 @@ class ClockManager:
         y = max(20, self.screen_h - self.win_h - 140)
         self.win.geometry(f"{self.win_w}x{self.win_h}+{x}+{y}")
 
-        # header (drag handle)
         header = tk.Frame(self.win, bg=PANEL, padx=10, pady=6)
         header.pack(fill="x")
         title = tk.Label(header, text="Charan Clock", bg=PANEL, fg=ACCENT, font=("Segoe UI", 10, "bold"))
@@ -352,13 +334,14 @@ class ClockManager:
             w.bind("<ButtonPress-1>", self._win_press)
             w.bind("<B1-Motion>", self._win_drag)
 
-        # tab bar
         bar = tk.Frame(self.win, bg=PANEL)
         bar.pack(fill="x")
         self.tab_labels, self.tab_frames = {}, {}
         for key, text in (("timer", "Timer"), ("stopwatch", "Stopwatch"), ("alarm", "Alarm Clock")):
-            lbl = tk.Label(bar, text=text, bg=PANEL, fg=MUTED, font=("Segoe UI", 9, "bold"),
-                           padx=14, pady=7, cursor="hand2")
+            lbl = tk.Label(
+                bar, text=text, bg=PANEL, fg=MUTED, font=("Segoe UI", 9, "bold"),
+                padx=14, pady=7, cursor="hand2",
+            )
             lbl.pack(side="left", expand=True, fill="x")
             lbl.bind("<Button-1>", lambda e, k=key: self._select_tab(k))
             self.tab_labels[key] = lbl
@@ -408,9 +391,11 @@ class ClockManager:
         entry_row.pack(pady=6)
         tk.Label(entry_row, text="Custom (HH:MM:SS)", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
         self.timer_var = tk.StringVar(value="00:10:00")
-        self.timer_entry = tk.Entry(entry_row, textvariable=self.timer_var, width=9, justify="center",
-                                    bg=PANEL, fg=TEXT, insertbackground=ACCENT, relief="flat",
-                                    font=("Consolas", 13))
+        self.timer_entry = tk.Entry(
+            entry_row, textvariable=self.timer_var, width=9, justify="center",
+            bg=PANEL, fg=TEXT, insertbackground=ACCENT, relief="flat",
+            font=("Consolas", 13),
+        )
         self.timer_entry.pack(side="left")
         self.timer_entry.bind("<Button-1>", lambda e: self.timer_entry.focus_force())
         self.timer_entry.bind("<KeyRelease>", self._on_timer_entry)
@@ -460,14 +445,20 @@ class ClockManager:
         box.pack(fill="both", expand=True, pady=(14, 0))
         scroll = tk.Scrollbar(box)
         scroll.pack(side="right", fill="y")
-        self.lap_list = tk.Listbox(box, bg="#090D16", fg="#E2E8F0", selectbackground=PANEL, relief="flat",
-                                   highlightthickness=0, font=("Consolas", 10), height=8,
-                                   yscrollcommand=scroll.set, activestyle="none")
+        self.lap_list = tk.Listbox(
+            box, bg="#090D16", fg="#E2E8F0", selectbackground=PANEL, relief="flat",
+            highlightthickness=0, font=("Consolas", 10), height=8,
+            yscrollcommand=scroll.set, activestyle="none",
+        )
         self.lap_list.pack(side="left", fill="both", expand=True)
         scroll.config(command=self.lap_list.yview)
 
     def _ui_sw_toggle(self):
-        self.sw_stop() if self.sw_running else self.sw_start_()
+        if self.sw_running:
+            self.sw_stop()
+            self._auto_close_after_completion()
+        else:
+            self.sw_start_()
 
     # ---- alarm tab
     def _build_alarm_tab(self):
@@ -479,8 +470,10 @@ class ClockManager:
         now = datetime.now()
         self.al_24h = tk.BooleanVar(value=False)
         self.al_ampm = tk.StringVar(value="AM" if now.hour < 12 else "PM")
-        spin_kw = dict(bg=PANEL, fg=TEXT, buttonbackground=PANEL, insertbackground=ACCENT, relief="flat",
-                       font=("Consolas", 15, "bold"), width=3, justify="center", wrap=True)
+        spin_kw = dict(
+            bg=PANEL, fg=TEXT, buttonbackground=PANEL, insertbackground=ACCENT, relief="flat",
+            font=("Consolas", 15, "bold"), width=3, justify="center", wrap=True,
+        )
         self.al_hour = tk.Spinbox(row1, from_=1, to=12, format="%02.0f", **spin_kw)
         self.al_hour.pack(side="left")
         tk.Label(row1, text=":", bg=BG, fg=TEXT, font=("Consolas", 15, "bold")).pack(side="left", padx=2)
@@ -489,24 +482,32 @@ class ClockManager:
         for sp in (self.al_hour, self.al_min):
             sp.bind("<Button-1>", lambda e, w=sp: w.focus_force())
         self.al_ampm_btn = tk.OptionMenu(row1, self.al_ampm, "AM", "PM")
-        self.al_ampm_btn.config(bg=PANEL, fg=TEXT, activebackground=ACCENT, activeforeground=BG, relief="flat",
-                                highlightthickness=0, font=("Segoe UI", 9, "bold"), width=3)
+        self.al_ampm_btn.config(
+            bg=PANEL, fg=TEXT, activebackground=ACCENT, activeforeground=BG, relief="flat",
+            highlightthickness=0, font=("Segoe UI", 9, "bold"), width=3,
+        )
         self.al_ampm_btn["menu"].config(bg=PANEL, fg=TEXT)
         self.al_ampm_btn.pack(side="left", padx=(8, 4))
-        tk.Checkbutton(row1, text="24h", variable=self.al_24h, command=self._apply_alarm_format, bg=BG, fg=MUTED,
-                       selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
-                       font=("Segoe UI", 9)).pack(side="left", padx=4)
+        tk.Checkbutton(
+            row1, text="24h", variable=self.al_24h, command=self._apply_alarm_format, bg=BG, fg=MUTED,
+            selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=4)
 
         row2 = tk.Frame(f, bg=BG)
         row2.pack(fill="x", pady=4)
         tk.Label(row2, text="Label", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
-        self.al_label = tk.Entry(row2, bg=PANEL, fg=TEXT, insertbackground=ACCENT, relief="flat",
-                                 font=("Segoe UI", 10), width=14)
+        self.al_label = tk.Entry(
+            row2, bg=PANEL, fg=TEXT, insertbackground=ACCENT, relief="flat",
+            font=("Segoe UI", 10), width=14,
+        )
         self.al_label.pack(side="left", padx=(0, 6))
         self.al_label.bind("<Button-1>", lambda e: self.al_label.focus_force())
         self.al_repeat = tk.BooleanVar(value=False)
-        tk.Checkbutton(row2, text="Daily", variable=self.al_repeat, bg=BG, fg=MUTED, selectcolor=PANEL,
-                       activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 9)).pack(side="left")
+        tk.Checkbutton(
+            row2, text="Daily", variable=self.al_repeat, bg=BG, fg=MUTED, selectcolor=PANEL,
+            activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 9),
+        ).pack(side="left")
         self._btn(row2, "Add", self._ui_add_alarm, bg=ACCENT, fg=BG, padx=14).pack(side="right")
 
         self.al_status = tk.Label(f, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w")
@@ -570,22 +571,28 @@ class ClockManager:
         for child in self.al_list.winfo_children():
             child.destroy()
         if not self.alarms:
-            tk.Label(self.al_list, text="No alarms yet", bg="#090D16", fg=MUTED,
-                     font=("Segoe UI", 9), pady=14).pack()
+            tk.Label(
+                self.al_list, text="No alarms yet", bg="#090D16", fg=MUTED,
+                font=("Segoe UI", 9), pady=14,
+            ).pack()
             return
         for a in self.alarms:
             row = tk.Frame(self.al_list, bg="#090D16", pady=4, padx=8)
             row.pack(fill="x")
             on = a["enabled"]
-            tk.Label(row, text=fmt_time12(a["hour"], a["minute"]), bg="#090D16", fg=TEXT if on else MUTED,
-                     font=("Consolas", 15, "bold")).pack(side="left")
+            tk.Label(
+                row, text=fmt_time12(a["hour"], a["minute"]), bg="#090D16", fg=TEXT if on else MUTED,
+                font=("Consolas", 15, "bold"),
+            ).pack(side="left")
             sub = (a["label"] or "Alarm") + ("  ·  Daily" if a["repeat"] else "")
             tk.Label(row, text=sub, bg="#090D16", fg=MUTED, font=("Segoe UI", 8), padx=8).pack(side="left")
             d = tk.Label(row, text="✕", bg="#090D16", fg=DANGER, font=("Segoe UI", 10, "bold"), cursor="hand2", padx=4)
             d.pack(side="right")
             d.bind("<Button-1>", lambda e, i=a["id"]: self._delete_alarm_id(i))
-            t = tk.Label(row, text="ON" if on else "OFF", bg=OK if on else PANEL, fg=BG if on else MUTED,
-                         font=("Segoe UI", 8, "bold"), padx=7, pady=1, cursor="hand2")
+            t = tk.Label(
+                row, text="ON" if on else "OFF", bg=OK if on else PANEL, fg=BG if on else MUTED,
+                font=("Segoe UI", 8, "bold"), padx=7, pady=1, cursor="hand2",
+            )
             t.pack(side="right", padx=6)
             t.bind("<Button-1>", lambda e, i=a["id"]: self._toggle_alarm_id(i))
 
@@ -595,8 +602,10 @@ class ClockManager:
         self.pill.overrideredirect(True)
         self.pill.attributes("-topmost", True)
         self.pill.configure(bg=BG, highlightbackground=ACCENT, highlightthickness=1)
-        self.pill_label = tk.Label(self.pill, text="", bg=BG, fg=ACCENT, font=("Consolas", 12, "bold"),
-                                   padx=12, pady=4, cursor="hand2")
+        self.pill_label = tk.Label(
+            self.pill, text="", bg=BG, fg=ACCENT, font=("Consolas", 12, "bold"),
+            padx=12, pady=4, cursor="hand2",
+        )
         self.pill_label.pack()
         self.pill_x = max(10, (self.screen_w - 190) // 2)
         self.pill_y = 10
@@ -638,7 +647,12 @@ class ClockManager:
 
     # ------------------------------------------------------------------ window state
     def _anything_active(self) -> bool:
-        return self.timer_state in ("running", "paused") or self.sw_running or self.sw_accum > 0
+        return self.timer_state in ("running", "paused") or self.sw_running or (self.ringing is not None)
+
+    def _auto_close_after_completion(self):
+        """Automatically closes the clock window/pill once a task finishes and nothing else is running."""
+        if not self._anything_active():
+            self._hide_all()
 
     def _show_full(self, tab=None):
         if tab:
@@ -667,7 +681,6 @@ class ClockManager:
             self._hide_all()
 
     def _reveal_for(self, tab):
-        """Spec: setting a timer / starting a stopwatch opens (or updates) its tab."""
         if self.mode == "pill":
             self._select_tab(tab)
         else:
@@ -676,11 +689,15 @@ class ClockManager:
     # ------------------------------------------------------------------ timer logic
     def _refresh_timer(self):
         shown = math.ceil(self.timer_remaining) if self.timer_state == "running" else int(round(self.timer_remaining))
-        self.timer_label.config(text=fmt_hms(shown),
-                                fg=DANGER if self.timer_state == "finished" else (ACCENT if self.timer_state == "running" else TEXT))
+        self.timer_label.config(
+            text=fmt_hms(shown),
+            fg=DANGER if self.timer_state == "finished" else (ACCENT if self.timer_state == "running" else TEXT),
+        )
         self.timer_btn.config(text={"running": "Pause", "paused": "Resume"}.get(self.timer_state, "Start"))
-        self.timer_msg.config(text={"running": "Counting down...", "paused": "Paused",
-                                    "finished": "Time's up!"}.get(self.timer_state, ""), fg=MUTED)
+        self.timer_msg.config(
+            text={"running": "Counting down...", "paused": "Paused", "finished": "Time's up!"}.get(self.timer_state, ""),
+            fg=MUTED,
+        )
 
     def timer_set(self, seconds):
         seconds = int(max(1, seconds))
@@ -713,6 +730,7 @@ class ClockManager:
         self.timer_state = "idle"
         self.timer_remaining = float(self.timer_total)
         self._refresh_timer()
+        self._auto_close_after_completion()
 
     # ------------------------------------------------------------------ stopwatch logic
     def _sw_elapsed(self) -> float:
@@ -748,6 +766,7 @@ class ClockManager:
         self.lap_list.delete(0, "end")
         self.sw_btn.config(text="Start")
         self.sw_label.config(text=fmt_stopwatch(0))
+        self._auto_close_after_completion()
 
     # ------------------------------------------------------------------ alarm logic
     @staticmethod
@@ -755,14 +774,15 @@ class ClockManager:
         return now.replace(hour=alarm["hour"], minute=alarm["minute"], second=0, microsecond=0)
 
     def _arm(self, alarm):
-        """Mark today's occurrence as 'already handled' if its time has passed, so it can't ring instantly."""
         now = datetime.now()
         sched = self._sched_today(alarm, now)
         alarm["last_fired"] = sched.strftime("%Y-%m-%d %H:%M") if sched <= now else ""
 
     def alarm_add(self, hour, minute, label="", repeat=False) -> str:
-        alarm = {"id": uuid.uuid4().hex[:8], "hour": int(hour) % 24, "minute": int(minute) % 60,
-                 "label": label.strip(), "enabled": True, "repeat": bool(repeat), "last_fired": ""}
+        alarm = {
+            "id": uuid.uuid4().hex[:8], "hour": int(hour) % 24, "minute": int(minute) % 60,
+            "label": label.strip(), "enabled": True, "repeat": bool(repeat), "last_fired": "",
+        }
         self._arm(alarm)
         self.alarms.append(alarm)
         self.alarms.sort(key=lambda a: (a["hour"], a["minute"]))
@@ -858,7 +878,7 @@ class ClockManager:
         self._ring_timeout_id = self.root.after(RING_AUTOSTOP_MS, self._stop_ring)
 
     def _ring_loop(self, stop: threading.Event):
-        if stop.wait(2.2):  # let the spoken announcement finish first
+        if stop.wait(2.2):
             return
         while not stop.is_set():
             for freq, dur in ((880, 150), (1175, 150), (1568, 260)):
@@ -926,6 +946,8 @@ class ClockManager:
             self.timer_state = "idle"
             self.timer_remaining = float(self.timer_total)
             self._refresh_timer()
+        # Automatically close the clock window/pill once the alarm or timer work is completed
+        self._auto_close_after_completion()
 
     def snooze(self):
         ring = self.ringing
@@ -953,7 +975,7 @@ class ClockManager:
                 else:
                     self.timer_label.config(text=fmt_hms(math.ceil(self.timer_remaining)))
 
-            if self.mode == "full" and self.active_tab == "stopwatch" or self.sw_running:
+            if (self.mode == "full" and self.active_tab == "stopwatch") or self.sw_running:
                 self.sw_label.config(text=fmt_stopwatch(self._sw_elapsed()))
 
             if self.mode == "pill":
@@ -986,8 +1008,10 @@ class ClockManager:
                 return "Minimized the clock."
             if a in ("close", "hide"):
                 self._hide_all()
-                return "Closed the clock." + (" Your timer and alarms keep running in the background."
-                                              if self._anything_active() or any(x["enabled"] for x in self.alarms) else "")
+                return "Closed the clock." + (
+                    " Your timer and alarms keep running in the background."
+                    if self._anything_active() or any(x["enabled"] for x in self.alarms) else ""
+                )
             return f"I don't know the clock action '{action}'."
 
         if domain == "timer":
@@ -1017,6 +1041,7 @@ class ClockManager:
                 return "Timer reset."
             if a in ("cancel", "stop", "delete", "clear"):
                 if self.timer_state in ("idle", "finished") and not self.ringing:
+                    self._auto_close_after_completion()
                     return "No timer is running."
                 if self.ringing and self.ringing["kind"] == "timer":
                     self._stop_ring()
@@ -1039,9 +1064,12 @@ class ClockManager:
                 return "Stopwatch started."
             if a in ("stop", "pause"):
                 if not self.sw_running:
+                    self._auto_close_after_completion()
                     return "The stopwatch isn't running."
                 self.sw_stop()
-                return f"Stopwatch stopped at {say_duration(self.sw_accum)}."
+                elapsed_spoken = say_duration(self.sw_accum)
+                self._auto_close_after_completion()
+                return f"Stopwatch stopped at {elapsed_spoken}."
             if a == "lap":
                 lap = self.sw_lap()
                 if not lap:
@@ -1061,6 +1089,7 @@ class ClockManager:
         if domain == "alarm":
             if a in ("dismiss", "stop"):
                 if not self.ringing:
+                    self._auto_close_after_completion()
                     return "Nothing is ringing right now."
                 self._stop_ring()
                 return "Dismissed."
@@ -1075,10 +1104,13 @@ class ClockManager:
             if a == "list":
                 if not self.alarms:
                     return "You have no alarms set."
-                items = [fmt_time12(x["hour"], x["minute"])
-                         + (f" ({x['label']})" if x["label"] else "")
-                         + (" daily" if x["repeat"] else "")
-                         + ("" if x["enabled"] else " - off") for x in self.alarms]
+                items = [
+                    fmt_time12(x["hour"], x["minute"])
+                    + (f" ({x['label']})" if x["label"] else "")
+                    + (" daily" if x["repeat"] else "")
+                    + ("" if x["enabled"] else " - off")
+                    for x in self.alarms
+                ]
                 return f"You have {len(items)} alarm{'s' if len(items) != 1 else ''}: " + ", ".join(items) + "."
             if a in ("delete", "remove", "cancel", "delete_all", "enable", "disable"):
                 if a == "delete_all":
@@ -1086,6 +1118,7 @@ class ClockManager:
                     self.alarms.clear()
                     self._save_alarms()
                     self._render_alarms()
+                    self._auto_close_after_completion()
                     return f"Deleted {n} alarm{'s' if n != 1 else ''}." if n else "You have no alarms."
                 matches = self._find_alarms(kw.get("hour"), kw.get("minute"))
                 if not matches:
@@ -1102,22 +1135,20 @@ class ClockManager:
                 self._save_alarms()
                 self._render_alarms()
                 t = fmt_time12(matches[0]["hour"], matches[0]["minute"])
-                verb = {"delete": "Deleted", "remove": "Deleted", "cancel": "Deleted",
-                        "enable": "Turned on", "disable": "Turned off"}[a]
+                verb = {
+                    "delete": "Deleted", "remove": "Deleted", "cancel": "Deleted",
+                    "enable": "Turned on", "disable": "Turned off",
+                }[a]
                 return f"{verb} the {t} alarm."
             return f"I don't know the alarm action '{action}'."
 
         return "Unknown clock command."
 
 
-# --------------------------------------------------------------------------------------
-# Module-level API
-# --------------------------------------------------------------------------------------
 _manager = None
 
 
 def init(root, speak_fn=None, notify_fn=None) -> ClockManager:
-    """Create the clock subsystem once, on the Tk main thread."""
     global _manager
     if _manager is None:
         _manager = ClockManager(root, speak_fn=speak_fn, notify_fn=notify_fn)
@@ -1128,21 +1159,16 @@ def get_manager():
     return _manager
 
 
-# --------------------------------------------------------------------------------------
-# Offline voice / text fast-path
-# --------------------------------------------------------------------------------------
-_CLOCK_GATE = re.compile(r"\b(timers?|stop\s?watch|alarms?|clock|snooze|wake me)\b")
+_CLOCK_GATE = re.compile(r"\b(a?timers?|stop\s?watch|alarms?|clock|snooze|wake me)\b")
 _FILLER = re.compile(r"\b(please|charan|hey|can you|could you|would you|will you|for me|kindly)\b")
 
 
 def try_fast_path(prompt: str):
-    """Returns a spoken reply if `prompt` is a clock command, otherwise None."""
     mgr = _manager
     if mgr is None:
         return None
     p = prompt.lower().strip().rstrip(".?!,")
 
-    # something is ringing: allow short "stop" / "snooze" replies
     if mgr.is_ringing():
         if "snooze" in p:
             return mgr.execute("alarm", "snooze")
@@ -1153,6 +1179,8 @@ def try_fast_path(prompt: str):
         return None
 
     p = _FILLER.sub(" ", p)
+    p = re.sub(r"\batimer\b", "a timer", p)
+    p = re.sub(r"\bminuites?\b", "minutes", p)
     p = re.sub(r"\bstop\s+watch\b", "stopwatch", p)
     p = re.sub(r"\bminimi[sz]e\b", "minimize", p)
     p = _normalize_numbers(re.sub(r"\s+", " ", p).strip())
@@ -1165,12 +1193,18 @@ def try_fast_path(prompt: str):
     def tab_for(text):
         return "stopwatch" if "stopwatch" in text else "alarm" if re.search(r"\balarms?\b", text) else "timer"
 
-    # --- widget window controls ---
+    # --- widget window controls (never intercept "set timer for 10s and close after") ---
     if has_clock and re.search(r"\b(minimize|collapse|shrink)\b", p):
         return mgr.execute("widget", "minimize")
     if has_clock and re.search(r"\b(expand|maximi[sz]e|restore|enlarge)\b", p):
         return mgr.execute("widget", "expand", tab=tab_for(p) if re.search(r"\b(timer|stopwatch|alarm)\b", p) else "")
-    if has_clock and re.search(r"\b(close|hide|exit|quit)\b", p) and re.search(r"\b(clock|widget|window|app|timer|stopwatch|alarm clock)\b", p):
+    if (
+        has_clock
+        and not parse_duration(p)
+        and not re.search(r"\b(after|when|once|completing)\b", p)
+        and re.search(r"\b(close|hide|exit|quit)\b", p)
+        and re.search(r"\b(clock|widget|window|app|timer|stopwatch|alarm clock)\b", p)
+    ):
         return mgr.execute("widget", "close")
 
     # --- stopwatch ---
@@ -1203,20 +1237,22 @@ def try_fast_path(prompt: str):
 
     # --- timer ---
     if has_timer:
+        secs = parse_duration(p)
+        if secs and re.search(r"\b(set|start|begin|create|make|run|put|new)\b", p):
+            return mgr.execute("timer", "start", seconds=secs)
         if re.search(r"\b(cancel|delete|remove|clear|stop|end|kill|abort|discard|turn off|switch off)\b", p):
             return mgr.execute("timer", "cancel")
         if re.search(r"\bpause\b", p):
             return mgr.execute("timer", "pause")
         if re.search(r"\b(resume|continue|unpause)\b", p):
             return mgr.execute("timer", "resume")
-        if re.search(r"\brestart\b", p) and not parse_duration(p):
+        if re.search(r"\brestart\b", p) and not secs:
             mgr.execute("timer", "reset")
             return mgr.execute("timer", "start", seconds=mgr.timer_total)
         if re.search(r"\breset\b", p):
             return mgr.execute("timer", "reset")
         if re.search(r"\b(how much|how long|time left|remaining|status|check|what)\b", p) and not re.search(r"\b(set|start)\b", p):
             return mgr.execute("timer", "status")
-        secs = parse_duration(p)
         if secs:
             return mgr.execute("timer", "start", seconds=secs)
         if re.search(r"\b(set|start|begin|create|make|run|new)\b", p):
@@ -1246,7 +1282,7 @@ def try_fast_path(prompt: str):
         if re.search(r"\b(set|add|create|make|new|wake me|alarm)\b", p):
             if not parsed:
                 if re.search(r"\b(set|add|create|make|new|wake me)\b", p):
-                    return mgr.execute("alarm", "add")  # asks for the time
+                    return mgr.execute("alarm", "add")
                 return None
             rest = p.replace(parsed[3], " ", 1) if parsed[3] in p else p
             repeat = bool(re.search(r"\b(daily|every\s?day|everyday|each day|repeat(?:ing)?)\b", rest))
@@ -1257,9 +1293,6 @@ def try_fast_path(prompt: str):
     return None
 
 
-# --------------------------------------------------------------------------------------
-# Gemini tools (plain types + docstrings so automatic function calling works)
-# --------------------------------------------------------------------------------------
 def _need_manager():
     return None if _manager else "The clock widget isn't available."
 
@@ -1297,7 +1330,6 @@ def control_clock_widget(action: str, tab: str = "timer") -> str:
 
 
 if __name__ == "__main__":
-    # Stand-alone demo:  python clock_widget.py
     demo_root = tk.Tk()
     demo_root.withdraw()
     init(demo_root, notify_fn=lambda text, speak=True: print("[NOTIFY]", text))

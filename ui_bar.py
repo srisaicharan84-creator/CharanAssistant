@@ -17,8 +17,9 @@ import threading
 import tkinter as tk
 from collections import deque
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
@@ -27,6 +28,8 @@ import sounddevice as sd
 import speech_recognition as sr
 from google import genai
 from google.genai import types
+import clock_widget
+import background_desktop
 from tools import (
     speak,
     KNOWN_SITES,
@@ -68,24 +71,16 @@ from office_workspace import (
     check_calendar_reminders,
     manage_google_workspace,
 )
-import clock_widget
-import background_desktop
 
 WAKE_WORDS = [
     "hey charan", "ok charan", "hi charan", "charan",
     "hey sharan", "ok sharan", "hi sharan", "sharan",
     "hey karan", "karan", "saran", "charon",
     "assistant", "jarvis",
-    "hey sharon", "sharon", "cheran", "chiran", "kiran",
 ]
 SAMPLE_RATE = 16000
 MIC_GAIN = 2.4
-RMS_THRESHOLD = 260        # reference level; the real threshold now adapts to your room noise
-RMS_MIN_THRESHOLD = 90     # never go below this (avoids reacting to pure hiss)
-_mic_env = os.environ.get("CHARAN_MIC_DEVICE", "").strip()
-MIC_DEVICE = int(_mic_env) if _mic_env.isdigit() else (_mic_env or None)   # set CHARAN_MIC_DEVICE in .env
-VOICE_DEBUG = os.environ.get("CHARAN_VOICE_DEBUG", "1") != "0"             # show "Heard: ..." hints
-VOICE_LOG = Path(__file__).resolve().parent / "voice_debug.log"
+RMS_THRESHOLD = 260
 TRANSPARENT_KEY = "#010101"
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen")
 HISTORY_FILE = Path(__file__).resolve().parent / "chat_history.jsonl"
@@ -94,28 +89,31 @@ api_key = os.environ.get("GEMINI_API_KEY")
 client = genai.Client(api_key=api_key) if api_key else None
 
 
-def _voice_log(msg: str):
-    """Writes voice/mic events to voice_debug.log (pythonw has no console, so print() is invisible)."""
+def _now_ist() -> datetime:
+    """Returns the exact current date and time in Indian Standard Time (Asia/Kolkata, UTC+05:30)."""
     try:
-        if VOICE_LOG.exists() and VOICE_LOG.stat().st_size > 400_000:
-            VOICE_LOG.write_text("", encoding="utf-8")
-        with open(VOICE_LOG, "a", encoding="utf-8") as f:
-            f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
+        return datetime.now(ZoneInfo("Asia/Kolkata"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=5, minutes=30)))
+
+
+def _append_history_entry(user_cmd: str, assistant_reply: str, source: str = "gemini"):
+    """Persists every user command and Charan reply to disk with IST timestamps."""
+    try:
+        entry = {
+            "timestamp": _now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
+            "user": user_cmd.strip(),
+            "assistant": assistant_reply.strip(),
+            "source": source,
+        }
+        with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
 
-_HISTORY_LOCK = threading.Lock()
-_ORB = None  # set to the CharanGlowingOrb instance once the UI exists
-
-_HISTORY_NUMBERS = {
-    "a": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-}
-
-
-def _read_all_history() -> list[dict]:
-    """Reads every saved record (skips corrupt lines instead of failing)."""
+def _load_recent_history(limit: int = 20) -> list[dict]:
+    """Reads the most recent saved command/response records from disk."""
     if not HISTORY_FILE.exists():
         return []
     records = []
@@ -123,131 +121,11 @@ def _read_all_history() -> list[dict]:
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(rec, dict):
-                    records.append(rec)
+                if line:
+                    records.append(json.loads(line))
     except Exception:
         return []
-    return records
-
-
-def _write_all_history(records: list[dict]):
-    """Atomically rewrites the history file (caller must hold _HISTORY_LOCK)."""
-    tmp = HISTORY_FILE.with_suffix(".jsonl.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    os.replace(tmp, HISTORY_FILE)
-
-
-def _refresh_history_ui():
-    """Asks the History window (if open) to redraw itself from the Tk thread."""
-    orb = _ORB
-    if orb is not None:
-        try:
-            orb.root.after(0, orb._refresh_history_viewer)
-        except Exception:
-            pass
-
-
-def _append_history_entry(user_cmd: str, assistant_reply: str, source: str = "gemini"):
-    """Persists every user command and Charan reply to disk with timestamps."""
-    try:
-        entry = {
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "user": user_cmd.strip(),
-            "assistant": assistant_reply.strip(),
-            "source": source,
-        }
-        with _HISTORY_LOCK:
-            with open(HISTORY_FILE, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
-
-
-def _load_recent_history(limit: int = 20) -> list[dict]:
-    """Reads the most recent saved command/response records from disk."""
-    return _read_all_history()[-limit:]
-
-
-def _delete_history_record(record: dict) -> bool:
-    """Deletes one specific entry (used by the per-entry Delete buttons)."""
-    with _HISTORY_LOCK:
-        records = _read_all_history()
-        for i in range(len(records) - 1, -1, -1):
-            if records[i] == record:
-                del records[i]
-                _write_all_history(records)
-                break
-        else:
-            return False
-    _refresh_history_ui()
-    return True
-
-
-def delete_last_history_entries(count: int = 1) -> str:
-    """Deletes the most recent saved history entries."""
-    count = max(1, min(50, int(count)))
-    with _HISTORY_LOCK:
-        records = _read_all_history()
-        if not records:
-            return "There is no saved history to delete."
-        n = min(count, len(records))
-        removed = records[-n:]
-        _write_all_history(records[:-n])
-    _refresh_history_ui()
-    if n == 1:
-        return f"Deleted the last history entry: '{removed[0].get('user', '')[:60]}'."
-    return f"Deleted the last {n} history entries."
-
-
-def clear_all_history() -> str:
-    """Erases the whole saved command history."""
-    with _HISTORY_LOCK:
-        n = len(_read_all_history())
-        _write_all_history([])
-    _refresh_history_ui()
-    return f"Cleared all {n} history entries." if n else "Your command history was already empty."
-
-
-def delete_command_history(scope: str = "last", count: int = 1) -> str:
-    """Deletes saved command history. scope='last' removes the most recent `count` entries;
-    scope='all' erases everything (only after the user has confirmed)."""
-    if str(scope).lower() in ("all", "everything", "clear"):
-        return clear_all_history()
-    return delete_last_history_entries(count)
-
-
-def _parse_history_command(p: str):
-    """Recognises 'delete last history', 'remove last 3 commands', 'clear command history'..."""
-    p = re.sub(r"\b(please|charan|hey)\b", " ", p.lower())
-    p = re.sub(r"\s+", " ", p).strip().rstrip(".!?")
-    m = re.match(
-        r"^(?:delete|remove|erase|clear)\s+(?:the\s+)?(?:last|latest|previous|most recent)\s*"
-        r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)?\s*"
-        r"(?:(?:command|commands|entry|entries|history|item|items|message|messages|response|responses|conversation|conversations)\s*)+"
-        r"(?:from\s+(?:the\s+|my\s+)?(?:command\s+|chat\s+)?history)?$",
-        p,
-    )
-    if m:
-        raw = m.group(1)
-        n = int(raw) if raw and raw.isdigit() else _HISTORY_NUMBERS.get(raw or "", 1)
-        return ("last", n)
-    if re.match(
-        r"^(?:clear|delete|erase|wipe|remove|reset)\s+(?:all\s+|the\s+|my\s+|entire\s+|whole\s+|saved\s+)*"
-        r"(?:command\s+|chat\s+|conversation\s+)?history(?:\s+entries)?$",
-        p,
-    ) or re.match(
-        r"^(?:clear|delete|erase|wipe|remove)\s+(?:all\s+)?(?:commands|entries)\s+from\s+(?:the\s+|my\s+)?history$", p
-    ):
-        return ("clear",)
-    return None
+    return records[-limit:]
 
 
 def get_command_history(limit: int = 10) -> str:
@@ -264,25 +142,61 @@ def get_command_history(limit: int = 10) -> str:
     return "\n".join(lines)
 
 
+def delete_command_history(target: str = "last") -> str:
+    """Deletes saved command history entries from disk ('last' for the most recent entry, or 'all' to clear all)."""
+    if not HISTORY_FILE.exists():
+        return "No saved command history to delete."
+    t = (target or "last").lower().strip()
+    if any(w in t for w in ("all", "everything", "clear", "wipe")):
+        HISTORY_FILE.write_text("", encoding="utf-8")
+        return "Cleared all saved command history."
+    records = _load_recent_history(limit=500)
+    if not records:
+        return "No saved command history to delete."
+    removed = records.pop()
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        for item in records:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    return f"Deleted last history entry: '{removed.get('user', '')}'."
+
+
+def get_current_ist_time() -> str:
+    """Returns the exact current local time and date in Indian Standard Time (IST / Asia/Kolkata)."""
+    now = _now_ist()
+    return f"It is {now.strftime('%I:%M %p')} IST on {now.strftime('%A, %B %d, %Y')}."
+
+
 def _build_system_prompt() -> str:
-    today = datetime.now().strftime("%Y/%m/%d")
+    now_ist = _now_ist()
+    now_str = now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST (UTC+05:30)")
     return f"""
-You are Charan, a conversational Windows 11 personal assistant for Charan Sri Sai. Today's date is {today}.
+You are Charan, a conversational Windows 11 personal assistant for Charan Sri Sai in Rajkot, Gujarat, India.
+Current local date and time: {now_str}.
+- Always use Indian Standard Time (IST / UTC+05:30) when answering questions about time, schedules, or today's date. Call `get_current_ist_time` if you need the exact live clock time.
 - When checking emails, call `check_emails_and_notices(query=..., read_full=False)` first and ask "Yes, you have N email(s). Want to look at them?" before calling `read_full=True`.
 - Before deleting files (`delete_file_to_recycle_bin`), uninstalling applications (`uninstall_application`), or trashing emails (`delete_emails_to_trash`), ask the user to confirm first unless they already confirmed in the previous turn.
 - Use `list_open_windows` when asked what windows or apps are open, `snap_window` to move a window left/right/up/bottom, and `split_screen_windows` to split two apps side-by-side.
 - Use `analyze_screen` when asked about what is visible on the screen.
-- Use `get_command_history` whenever the user asks about previous commands they ran, what you said earlier, or past actions.
-- For timers, stopwatches and alarms ALWAYS use `manage_timer`, `manage_stopwatch`, `manage_alarm` and `control_clock_widget` (convert minutes/hours to seconds for timers). Never use any other reminder tool for these.
-- When the user wants something opened "in the background" or "on desktop 2", use `open_app_in_background`; use `bring_background_app_to_screen` when they ask to see it, `send_app_to_background` to hide an app, `list_background_apps` to say what is running there.
-- Use `delete_command_history` to delete saved command history (scope "last" or "all"); ask the user to confirm first before scope "all".
+- Use `get_command_history` or `delete_command_history` when asked to check, delete, or clear saved command history.
+- Use `manage_timer`, `manage_stopwatch`, `manage_alarm`, and `control_clock_widget` for timers, stopwatches, and alarms.
+- Use `open_app_in_background`, `bring_background_app_to_screen`, `send_app_to_background`, `list_background_apps`, and `switch_virtual_desktop` for background desktop control.
 - Keep replies natural, concise, and easy to listen to.
 """
 
 
 ALL_TOOLS = [
+    get_current_ist_time,
     get_command_history,
     delete_command_history,
+    clock_widget.manage_timer,
+    clock_widget.manage_stopwatch,
+    clock_widget.manage_alarm,
+    clock_widget.control_clock_widget,
+    background_desktop.open_app_in_background,
+    background_desktop.bring_background_app_to_screen,
+    background_desktop.send_app_to_background,
+    background_desktop.list_background_apps,
+    background_desktop.switch_virtual_desktop,
     analyze_screen,
     take_screenshot,
     toggle_screen_recording,
@@ -316,15 +230,7 @@ ALL_TOOLS = [
     manage_google_workspace,
     type_text_on_screen,
     press_keyboard_shortcut,
-    clock_widget.manage_timer,
-    clock_widget.manage_stopwatch,
-    clock_widget.manage_alarm,
-    clock_widget.control_clock_widget,
-    background_desktop.open_app_in_background,
-    background_desktop.bring_background_app_to_screen,
-    background_desktop.send_app_to_background,
-    background_desktop.list_background_apps,
-    background_desktop.switch_virtual_desktop,
+    set_timer_or_reminder,
 ]
 
 
@@ -350,9 +256,6 @@ class CharanGlowingOrb:
         self._drag_y = 0
         self._toast_hovered = False
         self.history_win = None
-        self._pending_confirm = None
-        self._skip_history_log = False
-        self._hist_buttons = []
 
         self.chat_history = []
         self.last_interaction = 0.0
@@ -367,12 +270,7 @@ class CharanGlowingOrb:
 
         self._build_orb_ui()
         self._build_corner_toast(self.screen_w)
-
-        global _ORB
-        _ORB = self
-        self.clock = clock_widget.init(self.root, speak_fn=speak, notify_fn=self._notify)
-        self._voice_alert_times = {}
-        self._setup_hotkey()
+        clock_widget.init(self.root, speak_fn=speak, notify_fn=self._notify)
 
         threading.Thread(target=self._background_voice_listener, daemon=True).start()
         self._animate_ring()
@@ -516,8 +414,16 @@ class CharanGlowingOrb:
         if not self._toast_hovered:
             self._hide_timer = self.root.after(delay_ms, self.toast.withdraw)
 
+    def _delete_last_history_ui(self):
+        delete_command_history("last")
+        self._refresh_history_viewer()
+
+    def _clear_all_history_ui(self):
+        delete_command_history("all")
+        self._refresh_history_viewer()
+
     def _open_history_viewer(self):
-        """Opens a scrollable popup showing saved commands and Charan's responses."""
+        """Opens a scrollable popup showing saved commands and Charan's responses with delete controls."""
         if self.history_win and self.history_win.winfo_exists():
             self.history_win.lift()
             self._refresh_history_viewer()
@@ -527,7 +433,7 @@ class CharanGlowingOrb:
         self.history_win.title("Charan Command History")
         self.history_win.attributes("-topmost", True)
         self.history_win.configure(bg="#0F172A")
-        w, h = 480, 420
+        w, h = 500, 420
         x = max(20, self.screen_w - w - 32)
         y = max(20, self.screen_h - h - 175)
         self.history_win.geometry(f"{w}x{h}+{x}+{y}")
@@ -536,11 +442,37 @@ class CharanGlowingOrb:
         top.pack(fill="x")
         tk.Label(
             top,
-            text="Saved Command & Response History",
+            text="Saved Command History",
             fg="#F8FAFC",
             bg="#1E293B",
             font=("Segoe UI", 10, "bold"),
         ).pack(side="left")
+
+        clear_btn = tk.Button(
+            top,
+            text="Clear All",
+            command=self._clear_all_history_ui,
+            bg="#991B1B",
+            fg="#FFFFFF",
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            cursor="hand2",
+        )
+        clear_btn.pack(side="right", padx=(6, 0))
+
+        del_btn = tk.Button(
+            top,
+            text="Delete Last",
+            command=self._delete_last_history_ui,
+            bg="#334155",
+            fg="#F8FAFC",
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            cursor="hand2",
+        )
+        del_btn.pack(side="right", padx=(6, 0))
 
         refresh_btn = tk.Button(
             top,
@@ -554,19 +486,6 @@ class CharanGlowingOrb:
             cursor="hand2",
         )
         refresh_btn.pack(side="right")
-
-        clear_btn = tk.Button(
-            top,
-            text="Clear All",
-            command=self._clear_history_clicked,
-            bg="#B91C1C",
-            fg="#FFFFFF",
-            relief="flat",
-            font=("Segoe UI", 8, "bold"),
-            padx=8,
-            cursor="hand2",
-        )
-        clear_btn.pack(side="right", padx=(0, 6))
 
         body = tk.Frame(self.history_win, bg="#0F172A", padx=10, pady=10)
         body.pack(fill="both", expand=True)
@@ -597,55 +516,18 @@ class CharanGlowingOrb:
     def _refresh_history_viewer(self):
         if not (self.history_win and self.history_win.winfo_exists()):
             return
-        for b in self._hist_buttons:
-            try:
-                b.destroy()
-            except Exception:
-                pass
-        self._hist_buttons = []
-
-        records = _read_all_history()[-50:]
+        records = _load_recent_history(limit=50)
         self.history_text.config(state="normal")
         self.history_text.delete("1.0", tk.END)
         if not records:
             self.history_text.insert(tk.END, "No saved commands yet. Speak or type a command to Charan.", "time")
         else:
             for item in records:
-                self.history_text.insert(tk.END, f"[{item.get('timestamp', '')}]  ", "time")
-                btn = tk.Button(
-                    self.history_text,
-                    text="Delete",
-                    command=lambda rec=item: self._delete_history_clicked(rec),
-                    bg="#7F1D1D",
-                    fg="#FECACA",
-                    activebackground="#B91C1C",
-                    activeforeground="#FFFFFF",
-                    relief="flat",
-                    font=("Segoe UI", 7, "bold"),
-                    padx=6,
-                    pady=0,
-                    cursor="hand2",
-                )
-                self._hist_buttons.append(btn)
-                self.history_text.window_create(tk.END, window=btn)
-                self.history_text.insert(tk.END, "\n")
+                self.history_text.insert(tk.END, f"[{item.get('timestamp', '')}]\n", "time")
                 self.history_text.insert(tk.END, f"You: {item.get('user', '')}\n", "user")
                 self.history_text.insert(tk.END, f"Charan: {item.get('assistant', '')}\n\n", "bot")
         self.history_text.see(tk.END)
         self.history_text.config(state="disabled")
-
-    def _delete_history_clicked(self, record: dict):
-        _delete_history_record(record)
-
-    def _clear_history_clicked(self):
-        from tkinter import messagebox
-
-        if messagebox.askyesno(
-            "Clear history",
-            "Permanently delete ALL saved command history?",
-            parent=self.history_win,
-        ):
-            clear_all_history()
 
     def _notify(self, text: str, speak_aloud: bool = True):
         def _show():
@@ -761,46 +643,41 @@ class CharanGlowingOrb:
         if p.startswith(("open chrome tabs (", "currently open windows (")):
             return None
 
-        # Pending yes/no confirmation (e.g. clearing the whole history)
-        if self._pending_confirm:
-            action, expires = self._pending_confirm
-            if time.time() > expires:
-                self._pending_confirm = None
-            elif re.match(
-                r"^(?:yes|yeah|yep|yup|sure|confirm|confirmed|do it|go ahead|ok|okay)\b"
-                r"(?:\s+(?:please|clear|delete|erase|wipe|it|all|the|history|command|chat)){0,5}$",
-                p,
-            ):
-                self._pending_confirm = None
-                if action == "clear_history":
-                    self._skip_history_log = True
-                    return clear_all_history()
-            elif re.match(r"^(?:no|nope|nah|cancel|never\s*mind|don'?t|do not)\b", p):
-                self._pending_confirm = None
-                self._skip_history_log = True
-                return "Okay, I won't delete anything."
+        # Offline Current Time & Date in IST (must run before clock_widget gate)
+        if not re.search(r"\b(timer|stopwatch|alarm)\b", p):
+            if re.search(r"\b(what(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+)?time|time\s+now|time\s+in\s+ist|current\s+time|tell\s+(?:me\s+)?(?:the\s+)?time)\b", p):
+                now_ist = _now_ist()
+                return f"The current time is {now_ist.strftime('%I:%M %p')} IST."
+            if re.search(r"\b(what(?:'s|\s+is)?\s+(?:the\s+|today'?s\s+)?date|today'?s\s+date|which\s+day\s+is\s+today|what\s+day\s+is\s+it)\b", p):
+                now_ist = _now_ist()
+                return f"Today is {now_ist.strftime('%A, %B %d, %Y')}."
 
-        # Delete last history entries / clear all history (all offline)
-        hist_cmd = _parse_history_command(p)
-        if hist_cmd:
-            self._skip_history_log = True
-            if hist_cmd[0] == "last":
-                return delete_last_history_entries(hist_cmd[1])
-            total = len(_read_all_history())
-            if total == 0:
-                return "Your command history is already empty."
-            self._pending_confirm = ("clear_history", time.time() + 20)
-            return f"Do you want me to permanently clear all {total} saved history entries? Say yes to confirm."
+        # Delete / Clear Command History
+        if re.search(r"\b(clear|delete|wipe|erase|remove)\b.*\b(all\s+)?(?:command\s+|chat\s+)?history\b", p):
+            mode = "all" if re.search(r"\b(all|everything|clear|wipe)\b", p) else "last"
+            msg = delete_command_history(mode)
+            self.root.after(0, self._refresh_history_viewer)
+            return msg
 
-        # Timer / Stopwatch / Alarm clock (clock_widget.py)
+        # Standalone Timer, Stopwatch & Alarm Clock
         clock_reply = clock_widget.try_fast_path(prompt)
         if clock_reply:
             return clock_reply
 
-        # Background virtual desktop (open / show / send apps on Desktop 2)
+        # Background Virtual Desktop (Desktop 2)
         bg_reply = background_desktop.try_fast_path(prompt)
         if bg_reply:
             return bg_reply
+
+        # Direct MS Office & Gmail fast-paths
+        if re.search(r"\bopen\s+(?:ms\s+|microsoft\s+)?word(?:\s+document)?\b", p):
+            return open_application("winword")
+        if re.search(r"\bopen\s+(?:ms\s+|microsoft\s+)?excel\b", p):
+            return open_application("excel")
+        if re.search(r"\bopen\s+(?:ms\s+|microsoft\s+)?powerpoint\b", p):
+            return open_application("powerpnt")
+        if re.search(r"\bopen\s+(?:my\s+)?(?:g?mail|inbox)\b", p):
+            return open_website("gmail")
 
         # Open History Popup Window
         if re.search(r"\b(open|show|view)\s+(?:command\s+|chat\s+)?history\b", p):
@@ -934,13 +811,9 @@ class CharanGlowingOrb:
         self.state = "active"
         self._notify(f"You: {prompt}", speak_aloud=False)
 
-        self._skip_history_log = False
         direct_result = self._try_direct_fast_path(prompt)
         if direct_result:
-            if self._skip_history_log:
-                self._skip_history_log = False
-            else:
-                _append_history_entry(prompt, direct_result, source="fast_path")
+            _append_history_entry(prompt, direct_result, source="fast_path")
             self._notify(direct_result, speak_aloud=True)
             return
 
@@ -996,49 +869,15 @@ class CharanGlowingOrb:
             if not self.is_speaking:
                 self.state = "muted" if self.mic_muted else "listening"
 
-    # ------------------------------------------------------------------ voice helpers
-    def _voice_alert(self, text: str, key: str = "", every: float = 30.0):
-        """Shows a throttled toast so mic/speech problems are visible even under pythonw."""
-        now = time.time()
-        if now - self._voice_alert_times.get(key, 0.0) < every:
-            return
-        self._voice_alert_times[key] = now
-        self._notify(text, speak_aloud=False)
-
-    def _setup_hotkey(self):
-        """Ctrl+Alt+Space = push-to-talk: the next thing you say runs without needing 'Hey Charan'."""
-        try:
-            import keyboard
-            keyboard.add_hotkey("ctrl+alt+space", self._hotkey_listen)
-            _voice_log("Push-to-talk hotkey registered: Ctrl+Alt+Space")
-        except ImportError:
-            _voice_log("Hotkey not available: pip install keyboard")
-        except Exception as e:
-            _voice_log(f"Hotkey error: {e!r}")
-
-    def _hotkey_listen(self):
-        self.mic_muted = False
-        self.wake_armed_until = time.time() + 12.0
-        self.state = "active"
-        self.root.after(0, lambda: self._notify("Listening... speak now.", speak_aloud=False))
-
-    # ------------------------------------------------------------------ microphone loop
     def _background_voice_listener(self):
         recognizer = sr.Recognizer()
         block_duration = 0.20
         block_size = int(SAMPLE_RATE * block_duration)
         pre_roll = deque(maxlen=4)
-        noise_floor = None
-        last_status = 0.0
-        last_error = ""
 
         while True:
             try:
-                with sd.InputStream(
-                    samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=block_size, device=MIC_DEVICE
-                ) as stream:
-                    _voice_log(f"Microphone opened (device={MIC_DEVICE if MIC_DEVICE is not None else 'default'})")
-                    last_error = ""
+                with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=block_size) as stream:
                     chunks = []
                     heard_speech = False
                     silent_blocks = 0
@@ -1057,20 +896,7 @@ class CharanGlowingOrb:
                         boosted = np.clip(data.astype(np.float32) * MIC_GAIN, -32768, 32767).astype(np.int16)
                         rms = float(np.sqrt(np.mean(boosted.astype(np.float32) ** 2)))
 
-                        # adaptive threshold: follows the room's background noise level
-                        if not heard_speech:
-                            if noise_floor is None:
-                                noise_floor = rms
-                            else:
-                                noise_floor = 0.97 * noise_floor + 0.03 * min(rms, noise_floor * 3 + 40)
-                        threshold = min(max(RMS_MIN_THRESHOLD, noise_floor * 2.6 + 30), RMS_THRESHOLD * 2)
-
-                        now = time.time()
-                        if now - last_status > 60:
-                            last_status = now
-                            _voice_log(f"mic status: rms={int(rms)} noise={int(noise_floor)} threshold={int(threshold)}")
-
-                        if rms > threshold:
+                        if rms > RMS_THRESHOLD:
                             if not heard_speech:
                                 heard_speech = True
                                 chunks.extend(pre_roll)
@@ -1088,7 +914,6 @@ class CharanGlowingOrb:
                                 silent_blocks = 0
                                 if not self.is_speaking and not self.mic_muted:
                                     self.state = "listening"
-                                _voice_log(f"captured {len(full_audio) / SAMPLE_RATE:.1f}s of speech, sending to recognizer")
                                 threading.Thread(
                                     target=self._transcribe_and_dispatch,
                                     args=(recognizer, full_audio),
@@ -1097,12 +922,8 @@ class CharanGlowingOrb:
                         else:
                             pre_roll.append(boosted)
             except Exception as e:
-                msg = f"{type(e).__name__}: {e}"
-                _voice_log(f"MIC STREAM ERROR: {msg}")
-                if msg != last_error:
-                    last_error = msg
-                    self._voice_alert(f"Microphone problem: {msg[:110]}", key="mic", every=30)
-                time.sleep(2.0)
+                print(f"[MIC STREAM ERROR] {e}")
+                time.sleep(0.5)
 
     def _transcribe_and_dispatch(self, recognizer: sr.Recognizer, full_audio: np.ndarray):
         """Transcribes captured audio in a separate thread so the mic never stops listening."""
@@ -1118,18 +939,7 @@ class CharanGlowingOrb:
             with sr.AudioFile(wav_buffer) as source:
                 audio = recognizer.record(source)
 
-            try:
-                heard = recognizer.recognize_google(audio, language="en-IN").lower().strip()
-            except sr.UnknownValueError:
-                _voice_log("speech detected but not understood")
-                return
-            except sr.RequestError as e:
-                _voice_log(f"SPEECH SERVICE ERROR: {e}")
-                self._voice_alert("Can't reach the speech service. Check your internet - text commands still work.",
-                                  key="stt", every=60)
-                return
-
-            _voice_log(f"HEARD: {heard}")
+            heard = recognizer.recognize_google(audio, language="en-IN").lower().strip()
             print(f"[HEARD] {heard}")
 
             if "welcome back" in heard or "systems online" in heard:
@@ -1160,14 +970,9 @@ class CharanGlowingOrb:
                         self.wake_armed_until = time.time() + 6.0
                         self.state = "active"
                     break
-            else:
-                if VOICE_DEBUG:
-                    self._voice_alert(
-                        f'Heard: "{heard[:70]}" - start with "Hey Charan" (or press Ctrl+Alt+Space).',
-                        key="nowake", every=8,
-                    )
+        except sr.UnknownValueError:
+            pass
         except Exception as e:
-            _voice_log(f"transcribe error: {e!r}")
             print(f"[STT ERROR] {e}")
 
     def _quit_app(self):
