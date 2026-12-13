@@ -1,11 +1,9 @@
-﻿.venv/
-__pycache__/
-.env
-_env
+﻿.env
 credentials.json
 token.json
 chat_history.jsonl
-alarms.json
-*.pyc
+.venv/
+__pycache__/
 
-*.log
+.vscode/
+voice_debug.log
