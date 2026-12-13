@@ -16,6 +16,7 @@ import time
 import threading
 import tkinter as tk
 from collections import deque
+from ctypes import wintypes
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -73,20 +74,42 @@ from office_workspace import (
 )
 
 WAKE_WORDS = [
-    "hey charan", "ok charan", "hi charan", "charan",
-    "hey sharan", "ok sharan", "hi sharan", "sharan",
-    "hey karan", "karan", "saran", "charon",
-    "assistant", "jarvis",
+    "hey lenovo", "ok lenovo", "hi lenovo", "lenovo", "hey lenova", "lenova",
+    "hey assistant", "ok assistant", "hi assistant", "assistant",
+    "hey charan", "ok charan", "hi charan", "charan", "chara",
+    "hey sharan", "sharan", "karan", "saran", "charon",
 ]
 SAMPLE_RATE = 16000
 MIC_GAIN = 2.4
 RMS_THRESHOLD = 260
 TRANSPARENT_KEY = "#010101"
+# Fastest low-latency model first for instant tool execution
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen")
 HISTORY_FILE = Path(__file__).resolve().parent / "chat_history.jsonl"
 
 api_key = os.environ.get("GEMINI_API_KEY")
 client = genai.Client(api_key=api_key) if api_key else None
+
+_user32 = ctypes.windll.user32
+_kernel32 = ctypes.windll.kernel32
+
+# Explicit 64-bit Win32 pointer signatures (prevents access violation on Python 3.14)
+_kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+_kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+_kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+_kernel32.GlobalLock.restype = wintypes.LPVOID
+_kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+_kernel32.GlobalUnlock.restype = wintypes.BOOL
+_user32.OpenClipboard.argtypes = [wintypes.HWND]
+_user32.OpenClipboard.restype = wintypes.BOOL
+_user32.EmptyClipboard.argtypes = []
+_user32.EmptyClipboard.restype = wintypes.BOOL
+_user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+_user32.SetClipboardData.restype = wintypes.HANDLE
+_user32.GetClipboardData.argtypes = [wintypes.UINT]
+_user32.GetClipboardData.restype = wintypes.HANDLE
+_user32.CloseClipboard.argtypes = []
+_user32.CloseClipboard.restype = wintypes.BOOL
 
 
 def _now_ist() -> datetime:
@@ -98,7 +121,7 @@ def _now_ist() -> datetime:
 
 
 def _append_history_entry(user_cmd: str, assistant_reply: str, source: str = "gemini"):
-    """Persists every user command and Charan reply to disk with IST timestamps."""
+    """Persists every user command and assistant reply to disk with IST timestamps."""
     try:
         entry = {
             "timestamp": _now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
@@ -113,7 +136,6 @@ def _append_history_entry(user_cmd: str, assistant_reply: str, source: str = "ge
 
 
 def _load_recent_history(limit: int = 20) -> list[dict]:
-    """Reads the most recent saved command/response records from disk."""
     if not HISTORY_FILE.exists():
         return []
     records = []
@@ -129,7 +151,7 @@ def _load_recent_history(limit: int = 20) -> list[dict]:
 
 
 def get_command_history(limit: int = 10) -> str:
-    """Retrieves previous commands the user gave and what Charan answered from persistent disk history."""
+    """Retrieves previous commands the user gave and what the assistant answered from persistent disk history."""
     items = _load_recent_history(limit=max(1, min(30, int(limit))))
     if not items:
         return "No saved command history found yet."
@@ -138,7 +160,7 @@ def get_command_history(limit: int = 10) -> str:
         ts = item.get("timestamp", "")
         u = item.get("user", "")
         a = item.get("assistant", "")
-        lines.append(f"{idx}. [{ts}] You: {u} -> Charan: {a}")
+        lines.append(f"{idx}. [{ts}] You: {u} -> Assistant: {a}")
     return "\n".join(lines)
 
 
@@ -166,21 +188,193 @@ def get_current_ist_time() -> str:
     return f"It is {now.strftime('%I:%M %p')} IST on {now.strftime('%A, %B %d, %Y')}."
 
 
+# --------------------------------------------------------------------------------------
+# Cross-Space Clipboard & Full Human-Yielding Cursor Automation Tools
+# --------------------------------------------------------------------------------------
+_saved_clipboard_notes: list[str] = []
+
+
+def _set_windows_clipboard(text: str):
+    """Copies UTF-16 text cleanly to the Windows system clipboard using 64-bit safe Win32 handles."""
+    if not text:
+        return
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    data = text.encode("utf-16-le") + b"\x00\x00"
+    h_mem = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not h_mem:
+        return
+    ptr = _kernel32.GlobalLock(h_mem)
+    if not ptr:
+        return
+    ctypes.memmove(ptr, data, len(data))
+    _kernel32.GlobalUnlock(h_mem)
+    if _user32.OpenClipboard(0):
+        try:
+            _user32.EmptyClipboard()
+            _user32.SetClipboardData(CF_UNICODETEXT, h_mem)
+        finally:
+            _user32.CloseClipboard()
+
+
+def _get_windows_clipboard() -> str:
+    CF_UNICODETEXT = 13
+    if not _user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+        return ""
+    if not _user32.OpenClipboard(0):
+        return ""
+    try:
+        handle = _user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return ""
+        ptr = _kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            _kernel32.GlobalUnlock(handle)
+    finally:
+        _user32.CloseClipboard()
+
+
+def copy_or_paste_text(action: str, text: str = "", target_app: str = "") -> str:
+    """Copies selected screen text or specific lines to the clipboard, or pastes them into the active screen or a target window.
+    action: 'copy_selection' (presses Ctrl+C and stores text), 'copy_text' (copies provided `text` to clipboard),
+    'paste' (focuses optional `target_app` and pastes via Ctrl+V), or 'read_clipboard'."""
+    act = (action or "").lower().strip()
+    if act == "copy_selection":
+        press_keyboard_shortcut("ctrl+c")
+        time.sleep(0.2)
+        copied = _get_windows_clipboard().strip()
+        if copied:
+            _saved_clipboard_notes.append(copied)
+            preview = copied if len(copied) <= 90 else copied[:87] + "..."
+            return f"Copied to clipboard: '{preview}'."
+        return "Triggered copy, but no text was selected."
+
+    if act == "copy_text":
+        if not text:
+            return "Tell me what text or lines you want me to copy."
+        _set_windows_clipboard(text)
+        _saved_clipboard_notes.append(text)
+        preview = text if len(text) <= 90 else text[:87] + "..."
+        return f"Copied '{preview}' to clipboard."
+
+    if act == "paste":
+        if target_app:
+            control_window(target_app, "restore")
+            time.sleep(0.3)
+        if text:
+            _set_windows_clipboard(text)
+            time.sleep(0.08)
+        if not _get_windows_clipboard() and _saved_clipboard_notes:
+            _set_windows_clipboard(_saved_clipboard_notes[-1])
+        press_keyboard_shortcut("ctrl+v")
+        return f"Pasted into {target_app}." if target_app else "Pasted clipboard content."
+
+    if act == "read_clipboard":
+        cur = _get_windows_clipboard().strip()
+        return f"Clipboard holds: {cur[:400]}" if cur else "Clipboard is empty."
+
+    return f"Unknown clipboard action '{action}'."
+
+
+def _get_cursor_pos() -> tuple[int, int]:
+    pt = wintypes.POINT()
+    _user32.GetCursorPos(ctypes.byref(pt))
+    return int(pt.x), int(pt.y)
+
+
+def _glide_cursor_to(target_x: int, target_y: int, steps: int = 12) -> bool:
+    """Moves the cursor smoothly and quickly to (target_x, target_y). Yields immediately if user moves mouse/trackpad."""
+    start_x, start_y = _get_cursor_pos()
+    expected_x, expected_y = start_x, start_y
+    for i in range(1, steps + 1):
+        cur_x, cur_y = _get_cursor_pos()
+        if abs(cur_x - expected_x) > 16 or abs(cur_y - expected_y) > 16:
+            return False
+        t = i / steps
+        ease = t * t * (3 - 2 * t)
+        nx = int(round(start_x + (target_x - start_x) * ease))
+        ny = int(round(start_y + (target_y - start_y) * ease))
+        _user32.SetCursorPos(nx, ny)
+        expected_x, expected_y = nx, ny
+        time.sleep(0.008)
+    cur_x, cur_y = _get_cursor_pos()
+    return abs(cur_x - expected_x) <= 16 and abs(cur_y - expected_y) <= 16
+
+
+def cursor_action(
+    action: str = "click",
+    x: int = 0,
+    y: int = 0,
+    x2: int = 0,
+    y2: int = 0,
+    scroll_amount: int = 0,
+) -> str:
+    """Takes over the laptop cursor to perform actions anywhere on screen, IMMEDIATELY yielding control back
+    if the user touches their physical mouse or trackpad.
+    action: 'move', 'click' (left click), 'double_click', 'right_click', 'drag' (from x,y to x2,y2),
+    or 'scroll' (positive scroll_amount scrolls up, negative scrolls down)."""
+    act = (action or "click").lower().strip()
+    tx, ty = int(x), int(y)
+
+    if act == "scroll":
+        if tx > 0 or ty > 0:
+            if not _glide_cursor_to(tx, ty):
+                return "Mouse movement detected — cursor returned to you."
+        amt = int(scroll_amount) if scroll_amount else -360
+        _user32.mouse_event(0x0800, 0, 0, amt, 0)
+        return f"Scrolled {'up' if amt > 0 else 'down'}."
+
+    if act == "drag":
+        if not _glide_cursor_to(tx, ty):
+            return "Mouse movement detected — cursor returned to you."
+        _user32.mouse_event(0x0002, 0, 0, 0, 0)
+        time.sleep(0.03)
+        ok = _glide_cursor_to(int(x2), int(y2), steps=16)
+        _user32.mouse_event(0x0004, 0, 0, 0, 0)
+        if not ok:
+            return "Mouse movement detected — released cursor to you."
+        return f"Dragged to ({int(x2)}, {int(y2)})."
+
+    if not _glide_cursor_to(tx, ty):
+        return "Mouse movement detected — cursor returned to you."
+
+    if act == "move":
+        return f"Moved cursor to ({tx}, {ty})."
+    if act == "right_click":
+        _user32.mouse_event(0x0008, 0, 0, 0, 0)
+        _user32.mouse_event(0x0010, 0, 0, 0, 0)
+        return f"Right-clicked at ({tx}, {ty})."
+    if act == "double_click":
+        for _ in range(2):
+            _user32.mouse_event(0x0002, 0, 0, 0, 0)
+            _user32.mouse_event(0x0004, 0, 0, 0, 0)
+            time.sleep(0.04)
+        return f"Double-clicked at ({tx}, {ty})."
+
+    _user32.mouse_event(0x0002, 0, 0, 0, 0)
+    _user32.mouse_event(0x0004, 0, 0, 0, 0)
+    return f"Clicked at ({tx}, {ty})."
+
+
 def _build_system_prompt() -> str:
     now_ist = _now_ist()
-    now_str = now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST (UTC+05:30)")
+    now_str = now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
+    screen_w = _user32.GetSystemMetrics(0)
+    screen_h = _user32.GetSystemMetrics(1)
     return f"""
-You are Charan, a conversational Windows 11 personal assistant for Charan Sri Sai in Rajkot, Gujarat, India.
-Current local date and time: {now_str}.
-- Always use Indian Standard Time (IST / UTC+05:30) when answering questions about time, schedules, or today's date. Call `get_current_ist_time` if you need the exact live clock time.
-- When checking emails, call `check_emails_and_notices(query=..., read_full=False)` first and ask "Yes, you have N email(s). Want to look at them?" before calling `read_full=True`.
-- Before deleting files (`delete_file_to_recycle_bin`), uninstalling applications (`uninstall_application`), or trashing emails (`delete_emails_to_trash`), ask the user to confirm first unless they already confirmed in the previous turn.
-- Use `list_open_windows` when asked what windows or apps are open, `snap_window` to move a window left/right/up/bottom, and `split_screen_windows` to split two apps side-by-side.
-- Use `analyze_screen` when asked about what is visible on the screen.
-- Use `get_command_history` or `delete_command_history` when asked to check, delete, or clear saved command history.
-- Use `manage_timer`, `manage_stopwatch`, `manage_alarm`, and `control_clock_widget` for timers, stopwatches, and alarms.
-- Use `open_app_in_background`, `bring_background_app_to_screen`, `send_app_to_background`, `list_background_apps`, and `switch_virtual_desktop` for background desktop control.
-- Keep replies natural, concise, and easy to listen to.
+You are Lenovo, a fast, intelligent Windows 11 personal assistant for Charan Sri Sai in Rajkot, India.
+Current time: {now_str}. Screen: {screen_w}x{screen_h}.
+
+RULES:
+- Be concise and execute tools immediately.
+- Multi-step & ordering: If the user says "open X before that close Y", call `close Y` FIRST and `open X` SECOND in the same turn.
+- Desktop 2 (background): Use `open_app_in_background` to run on Desktop 2; `read_or_copy_from_background` to read/copy lines from Desktop 2 without switching away from Desktop 1; `bring_background_app_to_screen` to show; `switch_virtual_desktop(1)` to return without closing; `close_background_work_and_return` only when asked to close.
+- Screen & Cursor: Use `analyze_screen` to locate UI elements in `0..{screen_w}` x `0..{screen_h}`, then `cursor_action`, `type_text_on_screen`, or `press_keyboard_shortcut`.
+- Confirmations: Ask before deleting files, uninstalling apps, or trashing emails; summarize inbox count before reading full emails.
 """
 
 
@@ -188,15 +382,19 @@ ALL_TOOLS = [
     get_current_ist_time,
     get_command_history,
     delete_command_history,
+    copy_or_paste_text,
+    cursor_action,
     clock_widget.manage_timer,
     clock_widget.manage_stopwatch,
     clock_widget.manage_alarm,
     clock_widget.control_clock_widget,
     background_desktop.open_app_in_background,
+    background_desktop.read_or_copy_from_background,
     background_desktop.bring_background_app_to_screen,
     background_desktop.send_app_to_background,
     background_desktop.list_background_apps,
     background_desktop.switch_virtual_desktop,
+    background_desktop.close_background_work_and_return,
     analyze_screen,
     take_screenshot,
     toggle_screen_recording,
@@ -233,11 +431,17 @@ ALL_TOOLS = [
     set_timer_or_reminder,
 ]
 
+_MULTI_STEP_RE = re.compile(
+    r"\b(?:before\s+that|after\s+that|and\s+then|then\s+(?:open|close|copy|paste|click|type|move|show|go|switch|play|search|send)|"
+    r"first\s+.+?\s+then|also\s+(?:open|close|copy|paste|click|type|move|show|go|switch))\b",
+    re.IGNORECASE,
+)
+
 
 class CharanGlowingOrb:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("Charan Orb")
+        self.root.title("Lenovo Assistant Orb")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg=TRANSPARENT_KEY)
@@ -246,12 +450,14 @@ class CharanGlowingOrb:
         self.orb_size = 96
         self.bar_width = 390
         self.input_open = False
-        self.state = "listening"
+        # Start directly in continuous hands-free mode so you never need to repeat the wake word
+        self.mic_muted = False
+        self.continuous_listen = True
+        self.state = "continuous"
         self.phase = 0.0
         self.is_speaking = False
         self.last_spoke_end = 0.0
         self.last_spoken_text = ""
-        self.mic_muted = False
         self._drag_x = 0
         self._drag_y = 0
         self._toast_hovered = False
@@ -261,6 +467,7 @@ class CharanGlowingOrb:
         self.last_interaction = 0.0
         self.awaiting_followup_until = 0.0
         self.wake_armed_until = 0.0
+        self._stt_lock = threading.Lock()
 
         self.screen_w = self.root.winfo_screenwidth()
         self.screen_h = self.root.winfo_screenheight()
@@ -275,7 +482,12 @@ class CharanGlowingOrb:
         threading.Thread(target=self._background_voice_listener, daemon=True).start()
         self._animate_ring()
 
-        self._notify("Welcome back, Charan! Systems online.", speak_aloud=True)
+        self._notify("Hands-free LIVE mode ready, Charan!", speak_aloud=True)
+
+    def _idle_state(self) -> str:
+        if self.mic_muted:
+            return "muted"
+        return "continuous" if self.continuous_listen else "listening"
 
     def _build_orb_ui(self):
         self.canvas = tk.Canvas(
@@ -351,7 +563,7 @@ class CharanGlowingOrb:
 
         tk.Label(
             header,
-            text="CHARAN",
+            text="LENOVO ASSISTANT",
             fg="#38BDF8",
             bg="#0F172A",
             font=("Segoe UI", 8, "bold"),
@@ -381,7 +593,7 @@ class CharanGlowingOrb:
         hist_btn.pack(side="right")
         hist_btn.bind("<Button-1>", lambda e: self._open_history_viewer())
 
-        self.toast_var = tk.StringVar(value="Welcome back, Charan!")
+        self.toast_var = tk.StringVar(value="Hands-free LIVE mode ready!")
         self.toast_lbl = tk.Label(
             inner,
             textvariable=self.toast_var,
@@ -408,7 +620,7 @@ class CharanGlowingOrb:
         self._toast_hovered = False
         self._schedule_toast_hide(12000)
 
-    def _schedule_toast_hide(self, delay_ms: int = 22000):
+    def _schedule_toast_hide(self, delay_ms: int = 18000):
         if self._hide_timer:
             self.root.after_cancel(self._hide_timer)
         if not self._toast_hovered:
@@ -423,14 +635,13 @@ class CharanGlowingOrb:
         self._refresh_history_viewer()
 
     def _open_history_viewer(self):
-        """Opens a scrollable popup showing saved commands and Charan's responses with delete controls."""
         if self.history_win and self.history_win.winfo_exists():
             self.history_win.lift()
             self._refresh_history_viewer()
             return
 
         self.history_win = tk.Toplevel(self.root)
-        self.history_win.title("Charan Command History")
+        self.history_win.title("Saved Command History")
         self.history_win.attributes("-topmost", True)
         self.history_win.configure(bg="#0F172A")
         w, h = 500, 420
@@ -520,12 +731,12 @@ class CharanGlowingOrb:
         self.history_text.config(state="normal")
         self.history_text.delete("1.0", tk.END)
         if not records:
-            self.history_text.insert(tk.END, "No saved commands yet. Speak or type a command to Charan.", "time")
+            self.history_text.insert(tk.END, "No saved commands yet. Speak or type a command.", "time")
         else:
             for item in records:
                 self.history_text.insert(tk.END, f"[{item.get('timestamp', '')}]\n", "time")
                 self.history_text.insert(tk.END, f"You: {item.get('user', '')}\n", "user")
-                self.history_text.insert(tk.END, f"Charan: {item.get('assistant', '')}\n\n", "bot")
+                self.history_text.insert(tk.END, f"Assistant: {item.get('assistant', '')}\n\n", "bot")
         self.history_text.see(tk.END)
         self.history_text.config(state="disabled")
 
@@ -536,7 +747,7 @@ class CharanGlowingOrb:
             height = max(100, lines * 20 + 28)
             self.toast.geometry(f"{self.toast_w}x{height}+{self.toast_x}+24")
             self.toast.deiconify()
-            self._schedule_toast_hide(22000)
+            self._schedule_toast_hide(18000)
             if self.history_win and self.history_win.winfo_exists():
                 self._refresh_history_viewer()
 
@@ -550,12 +761,12 @@ class CharanGlowingOrb:
                 try:
                     speak(text[:700])
                 finally:
-                    time.sleep(1.0)
+                    time.sleep(0.35)
                     self.last_spoke_end = time.time()
                     if "?" in text:
                         self.awaiting_followup_until = time.time() + 10.0
                     self.is_speaking = False
-                    self.state = "muted" if self.mic_muted else "listening"
+                    self.state = self._idle_state()
             threading.Thread(target=_tts, daemon=True).start()
 
     def _animate_ring(self):
@@ -565,20 +776,21 @@ class CharanGlowingOrb:
         pulse = math.sin(self.phase)
 
         palette = {
-            "listening": ("#0284C7", "#38BDF8", "#7DD3FC"),
-            "active":    ("#7C3AED", "#A78BFA", "#DDD6FE"),
-            "speaking":  ("#059669", "#34D399", "#A7F3D0"),
-            "muted":     ("#991B1B", "#EF4444", "#FCA5A5"),
+            "listening":  ("#0284C7", "#38BDF8", "#7DD3FC"),
+            "continuous": ("#D97706", "#F59E0B", "#FDE68A"),
+            "active":     ("#7C3AED", "#A78BFA", "#DDD6FE"),
+            "speaking":   ("#059669", "#34D399", "#A7F3D0"),
+            "muted":      ("#991B1B", "#EF4444", "#FCA5A5"),
         }
-        outer_c, mid_c, core_c = palette.get(self.state, palette["listening"])
+        outer_c, mid_c, core_c = palette.get(self.state, palette["continuous"])
 
         r1 = 38 + pulse * 3.5
         r2 = 31 + pulse * 2.0
         self.canvas.create_oval(cx - r1, cy - r1, cx + r1, cy + r1, outline=outer_c, width=2)
         self.canvas.create_oval(cx - r2, cy - r2, cx + r2, cy + r2, outline=mid_c, width=3)
         self.canvas.create_oval(cx - 25, cy - 25, cx + 25, cy + 25, fill="#090D16", outline=core_c, width=2)
-        label = "MUTE" if self.mic_muted else "AI"
-        self.canvas.create_text(cx, cy, text=label, fill=core_c, font=("Segoe UI", 9, "bold"))
+        label = "SLEEP" if self.mic_muted else ("LIVE" if self.continuous_listen else "AI")
+        self.canvas.create_text(cx, cy, text=label, fill=core_c, font=("Segoe UI", 8 if self.mic_muted else 9, "bold"))
 
         self.root.after(45, self._animate_ring)
 
@@ -618,10 +830,30 @@ class CharanGlowingOrb:
         cur_y = self.root.winfo_y()
         self.root.geometry(f"{self.orb_size}x{self.orb_size}+{cur_x}+{cur_y}")
 
+    def _set_listening_mode(self, mode: str, announce: bool = True):
+        if mode == "continuous":
+            self.mic_muted = False
+            self.continuous_listen = True
+            self.state = "continuous"
+            msg = "Hands-free LIVE mode ON."
+        elif mode == "sleep":
+            self.mic_muted = True
+            self.continuous_listen = False
+            self.wake_armed_until = 0.0
+            self.state = "muted"
+            msg = "Resting. Say 'Lenovo listen' when you need me."
+        else:
+            self.mic_muted = False
+            self.continuous_listen = False
+            self.state = "listening"
+            msg = "Wake-word mode active."
+        self._notify(msg, speak_aloud=announce)
+
     def _toggle_mic(self):
-        self.mic_muted = not self.mic_muted
-        self.state = "muted" if self.mic_muted else "listening"
-        self._notify("Microphone muted." if self.mic_muted else "Listening for 'Hey Charan'.", speak_aloud=False)
+        if self.mic_muted:
+            self._set_listening_mode("continuous", announce=False)
+        else:
+            self._set_listening_mode("sleep", announce=False)
 
     def _on_submit(self, event=None):
         prompt = self.entry.get().strip()
@@ -633,17 +865,42 @@ class CharanGlowingOrb:
 
     def _capture_and_read_screen(self, prompt: str) -> str:
         self.root.after(0, self.toast.withdraw)
-        time.sleep(0.18)
+        time.sleep(0.12)
         return analyze_screen(prompt)
 
+    def _handle_lifecycle_command(self, cmd: str) -> bool:
+        """Handles '<wake> listen/reason', '<wake> rest/go silent', and '<wake> exit'."""
+        c = re.sub(r"\s+", " ", cmd.lower().strip().rstrip(".?!,"))
+
+        if re.match(r"^(?:please\s+)?(?:exit|quit|close\s+yourself|shut\s+yourself\s+down|terminate|goodbye)$", c):
+            self._notify("Closing assistant. Goodbye, Charan!", speak_aloud=True)
+            time.sleep(1.4)
+            self.root.after(0, self._quit_app)
+            return True
+
+        if re.match(r"^(?:please\s+)?(?:go\s+silent|stop\s+listening|rest|sleep|mute\s+mic|be\s+quiet)$", c):
+            self._set_listening_mode("sleep", announce=True)
+            return True
+
+        if re.match(r"^(?:please\s+)?(?:listen|reason|wake\s+up|activate\s+mic|start\s+listening|unmute)$", c):
+            self._set_listening_mode("continuous", announce=True)
+            return True
+
+        return False
+
     def _try_direct_fast_path(self, prompt: str) -> str | None:
-        """Handles instant offline OS commands without consuming Gemini API quota."""
-        p = prompt.lower().strip()
+        """Instant offline fast-path for single-step commands (zero API latency)."""
+        p = re.sub(r"\s+", " ", prompt.lower().strip().rstrip(".?!,"))
+        p = re.sub(r"^(?:please|can you|could you)\s+", "", p)
 
         if p.startswith(("open chrome tabs (", "currently open windows (")):
             return None
 
-        # Offline Current Time & Date in IST (must run before clock_widget gate)
+        # Multi-step / chronological commands go straight to Gemini's planner
+        if _MULTI_STEP_RE.search(p):
+            return None
+
+        # 1. Offline Current Time & Date in IST
         if not re.search(r"\b(timer|stopwatch|alarm)\b", p):
             if re.search(r"\b(what(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+)?time|time\s+now|time\s+in\s+ist|current\s+time|tell\s+(?:me\s+)?(?:the\s+)?time)\b", p):
                 now_ist = _now_ist()
@@ -652,24 +909,51 @@ class CharanGlowingOrb:
                 now_ist = _now_ist()
                 return f"Today is {now_ist.strftime('%A, %B %d, %Y')}."
 
-        # Delete / Clear Command History
+        # 2. Background Virtual Desktop (Desktop 2) — checked before generic copy/paste
+        bg_reply = background_desktop.try_fast_path(prompt)
+        if bg_reply:
+            return bg_reply
+
+        # 3. Cross-space Copy & Paste fast-paths
+        if re.match(r"^(?:copy\s+(?:this|that|selected(?:\s+text)?|selection))$", p):
+            return copy_or_paste_text("copy_selection")
+        if re.search(r"\bcopy\b.*\b(?:showing\s+on|from|on)\s+(?:my\s+|the\s+)?screen\b", p):
+            self.root.after(0, self.toast.withdraw)
+            time.sleep(0.12)
+            extracted = analyze_screen(
+                "Transcribe ONLY the exact visible lines/text requested from my screen with no commentary: " + prompt
+            )
+            if extracted and not extracted.lower().startswith("error"):
+                _set_windows_clipboard(extracted)
+                _saved_clipboard_notes.append(extracted)
+                preview = extracted if len(extracted) <= 160 else extracted[:157] + "..."
+                return f"Copied screen lines to clipboard:\n{preview}"
+            return extracted
+        copy_txt = re.match(r"^copy\s+(.+)$", prompt.strip(), re.IGNORECASE)
+        if copy_txt and not re.search(r"\b(file|folder|image|screenshot|lines?|text)\b", p):
+            return copy_or_paste_text("copy_text", text=copy_txt.group(1).strip())
+        paste_in = re.match(r"^paste\s+(?:it\s+|that\s+|this\s+)?(?:in|into|on|to)\s+(.+)$", p)
+        if paste_in:
+            target = paste_in.group(1).strip()
+            if target in ("my screen", "screen", "here", "current screen", "active window"):
+                return copy_or_paste_text("paste")
+            return copy_or_paste_text("paste", target_app=target)
+        if re.match(r"^paste(?:\s+(?:it|that|this|here|there))?$", p):
+            return copy_or_paste_text("paste")
+
+        # 4. Delete / Clear Command History
         if re.search(r"\b(clear|delete|wipe|erase|remove)\b.*\b(all\s+)?(?:command\s+|chat\s+)?history\b", p):
             mode = "all" if re.search(r"\b(all|everything|clear|wipe)\b", p) else "last"
             msg = delete_command_history(mode)
             self.root.after(0, self._refresh_history_viewer)
             return msg
 
-        # Standalone Timer, Stopwatch & Alarm Clock
+        # 5. Standalone Timer, Stopwatch & Alarm Clock
         clock_reply = clock_widget.try_fast_path(prompt)
         if clock_reply:
             return clock_reply
 
-        # Background Virtual Desktop (Desktop 2)
-        bg_reply = background_desktop.try_fast_path(prompt)
-        if bg_reply:
-            return bg_reply
-
-        # Direct MS Office & Gmail fast-paths
+        # 6. Direct MS Office & Gmail fast-paths
         if re.search(r"\bopen\s+(?:ms\s+|microsoft\s+)?word(?:\s+document)?\b", p):
             return open_application("winword")
         if re.search(r"\bopen\s+(?:ms\s+|microsoft\s+)?excel\b", p):
@@ -679,69 +963,57 @@ class CharanGlowingOrb:
         if re.search(r"\bopen\s+(?:my\s+)?(?:g?mail|inbox)\b", p):
             return open_website("gmail")
 
-        # Open History Popup Window
+        # 7. Open History Popup Window
         if re.search(r"\b(open|show|view)\s+(?:command\s+|chat\s+)?history\b", p):
             self.root.after(0, self._open_history_viewer)
             recent = _load_recent_history(limit=3)
             if not recent:
                 return "Opened history window. No saved commands yet."
-            last = recent[-1]
-            return f"Opened history window. Last command was '{last['user']}'."
+            return f"Opened history window. Last command was '{recent[-1]['user']}'."
 
-        # Repeat / Read Last Response
+        # 8. Repeat / Read Last Response
         if re.search(r"\b(what\s+did\s+you\s+(?:just\s+)?say|repeat\s+(?:that|last)|last\s+response)\b", p):
             recent = _load_recent_history(limit=1)
             if recent:
                 return f"Last time you asked '{recent[-1]['user']}', and I replied: {recent[-1]['assistant']}"
             return "I haven't answered any saved commands yet."
 
-        # 0. Take Screenshot
+        # 9. Screenshot & Screen Recording
         if re.search(r"\b(take\s+(?:a\s+)?screenshot|take\s+screen\s*shot|capture\s+screen)\b", p):
             self.root.after(0, self.toast.withdraw)
-            time.sleep(0.18)
+            time.sleep(0.12)
             return take_screenshot()
-
-        # 1. Screen Recording
         if re.search(r"\b(screen\s*record|record\s+(?:my\s+)?screen|stop\s+recording)\b", p):
             return toggle_screen_recording(p)
 
-        # 2. Clear Clipboard
+        # 10. Clipboard Clear & Window Snapping
         if re.search(r"\b(clear|empty|wipe)\s+(?:the\s+)?clipboard\b", p):
             return clear_clipboard()
-
-        # 3. Split Screen & Window Snapping (left / right / up / bottom)
         split_match = re.search(r"\bsplit\s+(?:screen\s+)?(?:between\s+|with\s+)?(.+?)\s+(?:and|&)\s+(.+)$", p)
         if split_match:
             return split_screen_windows(split_match.group(1).strip(), split_match.group(2).strip())
-
         snap_match = re.match(r"^(?:move|snap)\s+(?:(.+?)\s+)?(?:to\s+(?:the\s+)?)?(left|right|up|top|down|bottom)$", p)
         if snap_match:
             return snap_window(snap_match.group(2), (snap_match.group(1) or "").strip())
 
-        # 4. List Currently Open Windows (VS Code, Chrome, etc.)
+        # 11. Windows List / Close All / Wi-Fi / Updates
         if re.search(r"\b(what|which|list|show|tell|say)\b.*\bwindows?\b", p):
             return list_open_windows()
-
-        # 5. Close All Open Windows
         if re.search(r"\bclose\s+all\s+(?:open\s+)?windows\b", p):
             return close_all_open_windows()
-
-        # 6. Wi-Fi List & Connect
         if re.search(r"\b(check|list|show|scan)\s+(?:available\s+)?wi-?fi\b", p):
             return manage_wifi("list")
         wifi_conn = re.match(r"^(?:connect\s+to\s+(?:wi-?fi\s+)?|select\s+wi-?fi\s+)(.+)$", p)
         if wifi_conn:
             return manage_wifi("connect", wifi_conn.group(1))
-
-        # 7. Check for Windows Updates
         if re.search(r"\b(check\s+(?:for\s+)?windows\s+updates?|windows\s+update)\b", p):
             return check_windows_updates()
 
-        # 8. Screen Reading / Vision
+        # 12. Screen Reading / Vision
         if re.search(r"\b(read|see|look at|explain|summarize|what'?s on|what is on)\b.*\b(screen|display|this page|error|window)\b", p) or p in ("read screen", "can you read screen", "read my screen"):
             return self._capture_and_read_screen(prompt)
 
-        # 9. Media playback controls
+        # 13. Media playback controls
         if re.search(r"\b(stop|pause|pasue)\b", p) and (len(p.split()) <= 2 or re.search(r"\b(song|music|video|youtube|playing|it)\b", p)):
             return control_media_playback("pause")
         if re.search(r"\b(resume|continue|unpause)\b", p):
@@ -751,43 +1023,35 @@ class CharanGlowingOrb:
         if re.search(r"\b(previous|prev)\b.*\b(song|video|track)\b", p):
             return control_media_playback("previous")
 
-        # 10. Offline System Health & Storage
+        # 14. Offline System Health & Power Controls
         if re.search(r"\b(ram|memory|heat|temp|temperature|cpu|storage|disk|space|running apps|open apps|system status|health)\b", p):
             return get_system_health(p)
-
-        # 11. Offline Power & User Controls
         if re.search(r"\b(shutdown|shut down|power off|restart|reboot|change user|switch user|sign out|lock laptop|lock screen)\b", p):
             return system_power_action(p)
 
-        # 12. List currently open Chrome tabs
+        # 15. Chrome Tabs & Local File Browser
         if re.search(r"\b(what|which|list|show|tell|say)\b.*\btabs?\b", p):
             return list_browser_tabs("chrome")
-
-        # 13. Offline Local File Browser
         file_match = re.match(r"^(?:open\s+file|find\s+file|find|search\s+file)\s+(.+)$", p)
         if file_match:
             return find_and_open_file(file_match.group(1))
 
-        # 14. Window & browser tab controls
+        # 16. Window & Browser Tab Controls
         win_match = re.match(r"^(minimise|minimize|collapse|hide|maximise|maximize|expand|restore|close|exit|quit)\s+(?:the\s+)?(.+)$", p)
         if win_match:
             return control_window(win_match.group(2).strip(), win_match.group(1))
-
-        # Reopen / Undo closed browser tab
         if re.search(r"\b(undo|reopen|restore)\b.*\b(close|closed)?\s*tab\b", p):
             return press_keyboard_shortcut("ctrl+shift+t")
-
-        # 15. New browser tab
         tab_match = re.match(r"^open\s+(?:a\s+)?new\s+tab(?:\s+in\s+(.+))?$", p)
         if tab_match:
             return open_new_browser_tab(tab_match.group(1) or "")
 
-        # 16. Play directly in existing YouTube tab
+        # 17. Play on YouTube
         play_yt_match = re.match(r"^play\s+(.+?)(?:\s+(?:on|in)\s+youtube)?$", p)
         if play_yt_match and play_yt_match.group(1).strip() not in KNOWN_APPS:
             return play_on_youtube(play_yt_match.group(1))
 
-        # 17. Open website, UWP app (Camera/Store), or desktop app (VS Code)
+        # 18. Open Website, UWP App, or Desktop App
         open_match = re.match(r"^open\s+(?:the\s+)?(.+)$", p)
         if open_match and ":" not in p and "tab" not in p:
             target = open_match.group(1).strip()
@@ -797,7 +1061,7 @@ class CharanGlowingOrb:
                 return open_application(target)
             return find_and_open_file(target)
 
-        # 18. Type text
+        # 19. Type text
         type_match = re.match(r"^type\s+(.+)$", prompt.strip(), re.IGNORECASE)
         if type_match:
             return type_text_on_screen(type_match.group(1))
@@ -806,6 +1070,9 @@ class CharanGlowingOrb:
 
     def _execute_prompt(self, prompt: str):
         if any(ord(ch) < 32 for ch in prompt) or "^" in prompt:
+            return
+
+        if self._handle_lifecycle_command(prompt):
             return
 
         self.state = "active"
@@ -831,13 +1098,22 @@ class CharanGlowingOrb:
             last_err = None
             for model_id in GEMINI_MODELS:
                 try:
+                    cfg_kwargs = dict(
+                        system_instruction=_build_system_prompt(),
+                        tools=ALL_TOOLS,
+                    )
+                    try:
+                        if model_id.startswith(("gemini-3", "gemini-4")):
+                            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
+                        else:
+                            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=512)
+                    except Exception:
+                        pass
+
                     chat = client.chats.create(
                         model=model_id,
                         history=self.chat_history,
-                        config=types.GenerateContentConfig(
-                            system_instruction=_build_system_prompt(),
-                            tools=ALL_TOOLS,
-                        ),
+                        config=types.GenerateContentConfig(**cfg_kwargs),
                     )
                     response = chat.send_message(prompt)
                     self.chat_history = chat.get_history()[-8:]
@@ -867,13 +1143,13 @@ class CharanGlowingOrb:
                 self._notify(f"Error: {err_msg[:90]}", speak_aloud=True)
         finally:
             if not self.is_speaking:
-                self.state = "muted" if self.mic_muted else "listening"
+                self.state = self._idle_state()
 
     def _background_voice_listener(self):
         recognizer = sr.Recognizer()
         block_duration = 0.20
         block_size = int(SAMPLE_RATE * block_duration)
-        pre_roll = deque(maxlen=4)
+        pre_roll = deque(maxlen=3)
 
         while True:
             try:
@@ -881,15 +1157,15 @@ class CharanGlowingOrb:
                     chunks = []
                     heard_speech = False
                     silent_blocks = 0
-                    max_blocks = int(10.0 / block_duration)
+                    max_blocks = int(9.0 / block_duration)
 
                     while True:
-                        if self.is_speaking or self.mic_muted or (time.time() - self.last_spoke_end < 1.0):
+                        if self.is_speaking or (time.time() - self.last_spoke_end < 0.45):
                             chunks.clear()
                             pre_roll.clear()
                             heard_speech = False
                             silent_blocks = 0
-                            time.sleep(0.15)
+                            time.sleep(0.1)
                             continue
 
                         data, _ = stream.read(block_size)
@@ -901,19 +1177,21 @@ class CharanGlowingOrb:
                                 heard_speech = True
                                 chunks.extend(pre_roll)
                                 pre_roll.clear()
-                                self.state = "active"
+                                if not self.mic_muted:
+                                    self.state = "active"
                             silent_blocks = 0
                             chunks.append(boosted)
                         elif heard_speech:
                             chunks.append(boosted)
                             silent_blocks += 1
-                            if silent_blocks >= 9 or len(chunks) >= max_blocks:
+                            # 4 blocks * 0.20s = 0.8s pause cutoff for fast response
+                            if silent_blocks >= 4 or len(chunks) >= max_blocks:
                                 full_audio = np.concatenate(chunks, axis=0)
                                 chunks.clear()
                                 heard_speech = False
                                 silent_blocks = 0
-                                if not self.is_speaking and not self.mic_muted:
-                                    self.state = "listening"
+                                if not self.is_speaking:
+                                    self.state = self._idle_state()
                                 threading.Thread(
                                     target=self._transcribe_and_dispatch,
                                     args=(recognizer, full_audio),
@@ -923,10 +1201,10 @@ class CharanGlowingOrb:
                             pre_roll.append(boosted)
             except Exception as e:
                 print(f"[MIC STREAM ERROR] {e}")
-                time.sleep(0.5)
+                time.sleep(0.4)
 
     def _transcribe_and_dispatch(self, recognizer: sr.Recognizer, full_audio: np.ndarray):
-        """Transcribes captured audio in a separate thread so the mic never stops listening."""
+        """Transcribes captured audio inside a thread lock so native FLAC/COM calls never collide."""
         try:
             wav_buffer = io.BytesIO()
             with wave.open(wav_buffer, "wb") as wf:
@@ -936,17 +1214,50 @@ class CharanGlowingOrb:
                 wf.writeframes(full_audio.tobytes())
 
             wav_buffer.seek(0)
-            with sr.AudioFile(wav_buffer) as source:
-                audio = recognizer.record(source)
-
-            heard = recognizer.recognize_google(audio, language="en-IN").lower().strip()
+            with self._stt_lock:
+                with sr.AudioFile(wav_buffer) as source:
+                    audio = recognizer.record(source)
+                heard = recognizer.recognize_google(audio, language="en-IN").lower().strip()
             print(f"[HEARD] {heard}")
 
-            if "welcome back" in heard or "systems online" in heard:
+            if (
+                "welcome back" in heard
+                or "hands-free live mode" in heard
+                or "resting. say" in heard
+            ):
                 return
             if self.last_spoken_text and len(heard) >= 6 and heard in self.last_spoken_text:
                 return
 
+            # 1. If resting/muted, wake on "<wake> listen/reason" or "<wake> exit"
+            if self.mic_muted:
+                for wake in WAKE_WORDS:
+                    if wake in heard:
+                        tail = heard.rsplit(wake, 1)[1].strip()
+                        if re.match(r"^(?:please\s+)?(?:listen|reason|wake\s+up|activate\s+mic|start\s+listening|unmute)\b", tail):
+                            self._set_listening_mode("continuous", announce=True)
+                        elif re.match(r"^(?:please\s+)?(?:exit|quit|close\s+yourself|terminate)\b", tail):
+                            self._handle_lifecycle_command("exit")
+                        return
+                return
+
+            # 2. Continuous Hands-Free Mode (default): strips optional wake word and runs immediately
+            if self.continuous_listen:
+                cleaned = heard
+                for wake in WAKE_WORDS:
+                    if cleaned.startswith(wake):
+                        cleaned = cleaned[len(wake):].strip()
+                        break
+                    elif wake in cleaned:
+                        tail = cleaned.rsplit(wake, 1)[1].strip()
+                        if re.match(r"^(?:please\s+)?(?:go\s+silent|stop\s+listening|rest|sleep|exit|quit)\b", tail):
+                            cleaned = tail
+                            break
+                if cleaned and len(cleaned.split()) >= 1:
+                    self._execute_prompt(cleaned)
+                return
+
+            # 3. Wake-Word Mode fallback
             if time.time() < self.awaiting_followup_until and len(heard.split()) >= 1:
                 self.awaiting_followup_until = 0.0
                 self._execute_prompt(heard)
