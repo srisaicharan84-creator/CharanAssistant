@@ -9,6 +9,21 @@ import os
 import queue
 import re
 import subprocess
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_orig_run = subprocess.run
+_orig_popen = subprocess.Popen
+
+def _silent_run(*args, **kwargs):
+    kwargs.setdefault("creationflags", _NO_WINDOW)
+    return _orig_run(*args, **kwargs)
+
+def _silent_popen(*args, **kwargs):
+    kwargs.setdefault("creationflags", _NO_WINDOW)
+    return _orig_popen(*args, **kwargs)
+
+subprocess.run = _silent_run
+subprocess.Popen = _silent_popen
+
 import threading
 import time
 from ctypes import wintypes
