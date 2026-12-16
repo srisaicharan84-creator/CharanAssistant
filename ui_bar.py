@@ -103,7 +103,7 @@ MIC_DEVICE = int(_mic_env) if _mic_env.isdigit() else (_mic_env or None)
 VOICE_DEBUG = os.environ.get("CHARAN_VOICE_DEBUG", "1") != "0"
 VOICE_LOG = Path(__file__).resolve().parent / "voice_debug.log"
 TRANSPARENT_KEY = "#010101"
-GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen")
+GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite")
 HISTORY_FILE = Path(__file__).resolve().parent / "chat_history.jsonl"
 
 api_key = os.environ.get("GEMINI_API_KEY")
@@ -344,7 +344,7 @@ def cursor_action(
 
 
 def close_browser_tab(tab_name: str = "") -> str:
-    """Closes ONLY a single browser tab (never the entire Chrome window)."""
+    """Closes ONLY a specific browser tab (never the entire Chrome window)."""
     return autonomous_agent.close_single_browser_tab(
         target_hint=tab_name,
         press_shortcut_fn=press_keyboard_shortcut,
@@ -363,7 +363,7 @@ Current time: {now_str}. Physical Screen Resolution: {screen_w}x{screen_h}.
 RULES:
 - Be concise and execute tools immediately.
 - Write all spoken responses in clean plain sentences without Markdown symbols (*, _, #, `) so voice readout sounds completely natural.
-- Closing Tabs vs Windows: To close a single browser tab or webpage, ALWAYS use `close_browser_tab` (Ctrl+W). NEVER call `control_window` with "close" on Chrome unless Charan explicitly asks to close the entire Chrome browser.
+- Closing Tabs vs Windows: To close a single browser tab or webpage, ALWAYS use `close_browser_tab` (UI Automation + Ctrl+W). NEVER call `control_window` with "close" on Chrome unless Charan explicitly asks to close the entire Chrome browser.
 - Screen & Cursor Control: First call `analyze_screen` to get exact physical `(x, y)` coordinates in `0..{screen_w}` x `0..{screen_h}`, then call `cursor_action` (`click`, `double_click`, `right_click`, `drag`, `select`, `scroll_down`, `scroll_up`, `move`). If Charan says "control back to me", call `release_cursor_control`.
 - Coding & Autonomous Tasks: Use `write_and_run_code` to create, run, and debug Python, HTML, JS, C, or C++ scripts in `ai_projects` or any requested folder.
 - Permission-Gated Web & Downloads: NEVER open an arbitrary external URL or download a file without calling `request_web_or_download_permission` first so Charan can explicitly approve it.
@@ -971,6 +971,10 @@ class CharanGlowingOrb:
         ):
             return autonomous_agent.release_cursor_control("voice")
 
+        # Screen control activation acknowledgment (handles "take/tech control on my screen")
+        if re.search(r"\b(?:take|tech|get|have|start)?\s*control\s+(?:of|on|over)?\s*(?:my\s+)?screen\b", p):
+            return "Screen control active. Tell me what to click, select, or scroll — or touch the mouse anytime to take control back."
+
         if p.startswith(("open chrome tabs (", "currently open windows (")):
             return None
 
@@ -1238,15 +1242,25 @@ class CharanGlowingOrb:
 
                     chat = client.chats.create(
                         model=model_id,
-                        history=self.chat_history,
+                        history=list(self.chat_history),
                         config=types.GenerateContentConfig(**cfg_kwargs),
                     )
                     response = chat.send_message(prompt)
-                    self.chat_history = chat.get_history()[-8:]
+                    # Keep only clean user/model text turns so interrupted tool calls never cause 400 errors
+                    clean_hist = [
+                        c for c in chat.get_history()
+                        if getattr(c, "role", "") in ("user", "model")
+                        and all(getattr(pt, "text", None) for pt in (getattr(c, "parts", None) or []))
+                    ]
+                    self.chat_history = clean_hist[-6:]
                     break
                 except Exception as m_err:
                     last_err = m_err
-                    if "404" in str(m_err) or "NOT_FOUND" in str(m_err):
+                    err_str = str(m_err)
+                    if "400" in err_str or "INVALID_ARGUMENT" in err_str:
+                        self.chat_history.clear()
+                        continue
+                    if any(code in err_str for code in ("404", "NOT_FOUND", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")):
                         continue
                     raise
 

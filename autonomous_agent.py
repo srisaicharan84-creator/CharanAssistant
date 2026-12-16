@@ -17,7 +17,6 @@ DOWNLOADS_DIR = Path.home() / "Downloads"
 _user32 = ctypes.windll.user32
 _pending_permission: dict | None = None
 
-# Human-priority cursor control state
 _cursor_active = False
 _cursor_abort = False
 _expected_pos = (0, 0)
@@ -25,9 +24,7 @@ _cursor_lock = threading.Lock()
 
 
 def enable_dpi_awareness():
-    """Aligns GetSystemMetrics, SetCursorPos, and mss physical pixels on Windows 11."""
     try:
-        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
         _user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         try:
@@ -46,12 +43,10 @@ def _get_pos() -> tuple[int, int]:
 
 
 def release_cursor_control(reason: str = "voice") -> str:
-    """Immediately aborts any AI cursor action, releases mouse buttons, and returns control to Charan."""
     global _cursor_active, _cursor_abort
     _cursor_abort = True
     _cursor_active = False
     try:
-        # Release left & right mouse buttons if a drag was in progress
         _user32.mouse_event(0x0004, 0, 0, 0, 0)
         _user32.mouse_event(0x0010, 0, 0, 0, 0)
     except Exception:
@@ -60,7 +55,6 @@ def release_cursor_control(reason: str = "voice") -> str:
 
 
 def _start_human_mouse_watcher(on_yield_callback=None):
-    """Watches at 33 Hz while AI moves/drags/scrolls; yields the instant Charan touches the mouse."""
     def _watch():
         global _cursor_active, _cursor_abort
         while _cursor_active and not _cursor_abort:
@@ -88,7 +82,6 @@ def smart_cursor_control(
     scroll_amount: int = 0,
     on_yield_callback=None,
 ) -> str:
-    """Moves, clicks, selects (drags), or scrolls with instant human-touch priority."""
     global _cursor_active, _cursor_abort, _expected_pos
 
     with _cursor_lock:
@@ -175,61 +168,92 @@ def smart_cursor_control(
 
 
 def close_single_browser_tab(target_hint: str = "", press_shortcut_fn=None) -> str:
-    """Closes ONLY the active or matching browser tab via Ctrl+W instead of killing Chrome."""
-    hint = (target_hint or "").strip()
+    """Finds and closes a SPECIFIC background or foreground browser tab using Windows UI Automation."""
+    hint = re.sub(r"[^a-zA-Z0-9 ._-]", "", (target_hint or "").strip())
     ps_script = f"""
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
+
 $wshell = New-Object -ComObject WScript.Shell
 $browsers = Get-Process chrome,msedge,brave -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne 0 }}
 if (-not $browsers) {{
     Write-Output "NO_BROWSER"
     exit
 }}
-$hint = "{hint.replace('"', '')}"
-$matched = $null
-if ($hint -ne "") {{
-    $matched = $browsers | Where-Object {{ $_.MainWindowTitle -like "*$hint*" }} | Select-Object -First 1
+
+$hint = "{hint}"
+if ($hint -eq "") {{
+    $b = $browsers | Select-Object -First 1
+    $wshell.AppActivate($b.Id) | Out-Null
+    Start-Sleep -Milliseconds 150
+    [System.Windows.Forms.SendKeys]::SendWait("^w")
+    Write-Output "CLOSED_CURRENT"
+    exit
 }}
-if (-not $matched) {{
-    $matched = $browsers | Select-Object -First 1
+
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$tabCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::TabItem
+)
+
+foreach ($b in $browsers) {{
+    try {{
+        $win = [System.Windows.Automation.AutomationElement]::FromHandle($b.MainWindowHandle)
+        if (-not $win) {{ continue }}
+        $tabs = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabCond)
+        foreach ($tab in $tabs) {{
+            $name = $tab.Current.Name
+            if ($name -and ($name -like "*$hint*")) {{
+                $wshell.AppActivate($b.Id) | Out-Null
+                Start-Sleep -Milliseconds 160
+                try {{
+                    $sel = $tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+                    $sel.Select()
+                    Start-Sleep -Milliseconds 140
+                }} catch {{
+                    try {{
+                        $inv = $tab.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+                        $inv.Invoke()
+                        Start-Sleep -Milliseconds 140
+                    }} catch {{}}
+                }}
+                [System.Windows.Forms.SendKeys]::SendWait("^w")
+                Write-Output ("CLOSED_SPECIFIC:" + $name)
+                exit
+            }}
+        }}
+    }} catch {{}}
 }}
-$wshell.AppActivate($matched.Id) | Out-Null
-Start-Sleep -Milliseconds 180
-[System.Windows.Forms.SendKeys]::SendWait("^w")
-Write-Output ("CLOSED_TAB:" + $matched.MainWindowTitle)
+
+Write-Output ("NOT_FOUND:" + $hint)
 """
     try:
         res = subprocess.run(
             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
             capture_output=True,
             text=True,
-            timeout=6,
+            timeout=8,
             creationflags=NO_WINDOW,
         )
         out = (res.stdout or "").strip()
         if "NO_BROWSER" in out:
             return "No open browser window found."
-        if "CLOSED_TAB:" in out:
-            return f"Closed the {hint or 'current'} browser tab."
+        if "CLOSED_SPECIFIC:" in out:
+            closed_title = out.split("CLOSED_SPECIFIC:", 1)[1].strip()
+            return f"Closed the {closed_title} tab."
+        if "CLOSED_CURRENT" in out:
+            return "Closed the current browser tab."
+        if "NOT_FOUND:" in out:
+            return f"Could not find an open browser tab matching {hint}."
     except Exception:
         pass
 
-    if press_shortcut_fn:
+    if not hint and press_shortcut_fn:
         press_shortcut_fn("ctrl+w")
-        return f"Closed the {hint or 'current'} tab."
-    return "Sent Ctrl+W to close the current tab."
-
-
-def _clean_for_speech(text: str) -> str:
-    """Strips Markdown and code symbols so TTS reads natural English instead of 'underscore' or 'asterisk'."""
-    t = re.sub(r"```[\s\S]*?```", " code block ", text)
-    t = re.sub(r"`([^`]+)`", r"\1", t)
-    t = re.sub(r"https?://\S+", " link ", t)
-    t = re.sub(r"[*_#~>|\\]+", " ", t)
-    t = re.sub(r"(?<=\w)_(?=\w)", " ", t)
-    t = t.replace("_", " ").replace("/", " ")
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
+        return "Closed the current tab."
+    return f"Could not locate a tab named {hint}."
 
 
 def write_and_run_code(
@@ -238,7 +262,6 @@ def write_and_run_code(
     run_after_saving: bool = True,
     folder: str = "",
 ) -> str:
-    """Writes code (Python, HTML, JS, C, C++, etc.) to a file and optionally executes it silently."""
     base_dir = Path(folder).expanduser() if folder else WORKSPACE_DIR
     base_dir.mkdir(parents=True, exist_ok=True)
     safe_name = Path(filename).name
@@ -277,7 +300,6 @@ def request_web_or_download_permission(
     save_filename: str = "",
     reason: str = "",
 ) -> str:
-    """Queues a website visit or file download and asks Charan for explicit voice/text permission first."""
     global _pending_permission
     act = (action_type or "visit").lower().strip()
     if not url.startswith(("http://", "https://")):
@@ -298,7 +320,6 @@ def request_web_or_download_permission(
 
 
 def handle_permission_reply(user_text: str) -> str | None:
-    """Checks if the user is approving or denying a pending web/download permission request."""
     global _pending_permission
     if not _pending_permission:
         return None
