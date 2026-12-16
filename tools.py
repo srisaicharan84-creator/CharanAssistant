@@ -131,12 +131,13 @@ def speak(text: str):
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
                 "$s.Rate = 1; "
-                f'$s.Speak("{clean[:650]}");'
+                "$s.Speak($env:CHARAN_TTS_TEXT);"
             )
             subprocess.run(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
                 capture_output=True,
                 timeout=18,
+                env=dict(os.environ, CHARAN_TTS_TEXT=clean[:650]),
             )
         except Exception as e:
             print(f"[TTS ERROR] {e}")
@@ -791,3 +792,93 @@ def set_timer_or_reminder(description: str) -> str:
         return res or f"Scheduled: {description}"
     except Exception as e:
         return f"Timer error: {e}"
+
+def send_whatsapp_message(recipient: str, message: str, use_web: bool = False) -> str:
+    """Sends a WhatsApp message via the Windows WhatsApp Desktop app (default) or WhatsApp Web (when use_web=True)."""
+    rec = recipient.strip()
+    msg = message.strip()
+    if not rec or not msg:
+        return "Please specify both the recipient and the message to send."
+
+    digits = re.sub(r"\D", "", rec)
+    is_phone = len(digits) >= 10 and digits.isdigit()
+    if is_phone and len(digits) == 10:
+        digits = "91" + digits
+
+    def _copy_unicode(text: str):
+        CF_UNICODETEXT = 13
+        GMEM_MOVEABLE = 0x0002
+        _kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        _kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        _kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        _kernel32.GlobalLock.restype = wintypes.LPVOID
+        _kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        _user32.OpenClipboard.argtypes = [wintypes.HWND]
+        _user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+
+        data = text.encode("utf-16-le") + b"\x00\x00"
+        h_mem = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if h_mem:
+            ptr = _kernel32.GlobalLock(h_mem)
+            if ptr:
+                ctypes.memmove(ptr, data, len(data))
+                _kernel32.GlobalUnlock(h_mem)
+                if _user32.OpenClipboard(0):
+                    try:
+                        _user32.EmptyClipboard()
+                        _user32.SetClipboardData(CF_UNICODETEXT, h_mem)
+                    finally:
+                        _user32.CloseClipboard()
+
+    if use_web:
+        if is_phone:
+            encoded_msg = urllib.parse.quote(msg)
+            webbrowser.open(f"https://web.whatsapp.com/send?phone={digits}&text={encoded_msg}")
+            time.sleep(7.5)
+            press_keyboard_shortcut("enter")
+            return f"Sent WhatsApp Web message to {rec}."
+        else:
+            webbrowser.open("https://web.whatsapp.com")
+            time.sleep(6.5)
+            press_keyboard_shortcut("ctrl+alt+/")
+            time.sleep(0.4)
+            _copy_unicode(rec)
+            press_keyboard_shortcut("ctrl+v")
+            time.sleep(1.5)
+            press_keyboard_shortcut("enter")
+            time.sleep(0.8)
+            _copy_unicode(msg)
+            press_keyboard_shortcut("ctrl+v")
+            time.sleep(0.3)
+            press_keyboard_shortcut("enter")
+            return f"Sent WhatsApp Web message to {rec}."
+
+    try:
+        os.startfile("whatsapp:")
+    except Exception:
+        open_anything_on_laptop("whatsapp")
+    time.sleep(2.4)
+
+    win = _find_window("whatsapp")
+    if win:
+        _user32.ShowWindow(win["hwnd"], 9)
+        _user32.SetForegroundWindow(win["hwnd"])
+        time.sleep(0.4)
+
+    press_keyboard_shortcut("ctrl+f")
+    time.sleep(0.45)
+    press_keyboard_shortcut("ctrl+a")
+    time.sleep(0.1)
+    _copy_unicode(digits if is_phone else rec)
+    press_keyboard_shortcut("ctrl+v")
+    time.sleep(1.4)
+    press_keyboard_shortcut("down")
+    time.sleep(0.25)
+    press_keyboard_shortcut("enter")
+    time.sleep(0.7)
+    _copy_unicode(msg)
+    press_keyboard_shortcut("ctrl+v")
+    time.sleep(0.3)
+    press_keyboard_shortcut("enter")
+    return f"Sent WhatsApp message to {rec}."
+        
