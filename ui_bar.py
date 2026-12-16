@@ -31,6 +31,7 @@ from google import genai
 from google.genai import types
 import clock_widget
 import background_desktop
+import autonomous_agent
 import voice_auth
 import extras
 import stt_engine
@@ -395,6 +396,9 @@ Current time: {now_str}. Screen: {screen_w}x{screen_h}.
 
 RULES:
 - Be concise and execute tools immediately.
+- Write all spoken responses in clean plain sentences without Markdown symbols (*, _, #, `) so voice readout sounds completely natural.
+- Coding & Autonomous Tasks: Use `write_and_run_code` to create, run, and debug Python, HTML, JS, C, or C++ scripts in `ai_projects` or any requested folder.
+- Permission-Gated Web & Downloads: NEVER open an arbitrary external URL or download a file without calling `request_web_or_download_permission` first so Charan can explicitly approve it.
 - WhatsApp Messaging: Use `send_whatsapp_message(recipient, message, use_web)`. Set `use_web=False` by default for the Windows WhatsApp Desktop app; set `use_web=True` ONLY when the user explicitly says "WhatsApp Web".
 - Universal App/Folder Launcher: Use `open_anything_on_laptop` to open ANY installed app (Start Menu or Microsoft Store/UWP), folder, file, or Windows setting across the laptop.
 - Multi-step & ordering: If the user says "open X before that close Y", call `close Y` FIRST and `open X` SECOND in the same turn.
@@ -415,6 +419,8 @@ ALL_TOOLS = [
     delete_command_history,
     clear_all_clipboard,
     copy_or_paste_text,
+    autonomous_agent.write_and_run_code,
+    autonomous_agent.request_web_or_download_permission,
     open_anything_on_laptop,
     send_whatsapp_message,
     cursor_action,
@@ -831,20 +837,24 @@ class CharanGlowingOrb:
     def _notify(self, text: str, speak_aloud: bool = True):
         if speak_aloud:
             self._last_reply = text
-            if self._suppress_tts:  # command came from the phone: answer there, don't talk out loud
+            if self._suppress_tts:
                 speak_aloud = False
 
-        def _show():
+        def _show(auto_hide: bool = True):
             self.toast_var.set(text)
             lines = max(3, min(18, text.count("\n") + (len(text) // 46) + 2))
             height = max(100, lines * 20 + 28)
             self.toast.geometry(f"{self.toast_w}x{height}+{self.toast_x}+24")
             self.toast.deiconify()
-            self._schedule_toast_hide(18000)
+            if self._hide_timer:
+                self.root.after_cancel(self._hide_timer)
+                self._hide_timer = None
+            if auto_hide:
+                self._schedule_toast_hide(18000)
             if self.history_win and self.history_win.winfo_exists():
                 self._refresh_history_viewer()
 
-        self.root.after(0, _show)
+        self.root.after(0, lambda: _show(auto_hide=not speak_aloud))
 
         if speak_aloud:
             def _tts():
@@ -852,7 +862,7 @@ class CharanGlowingOrb:
                 self.state = "speaking"
                 self.last_spoken_text = text.lower()
                 try:
-                    speak(text[:700])
+                    speak(text)
                 finally:
                     time.sleep(0.35)
                     self.last_spoke_end = time.time()
@@ -860,6 +870,7 @@ class CharanGlowingOrb:
                         self.awaiting_followup_until = time.time() + 10.0
                     self.is_speaking = False
                     self.state = self._idle_state()
+                    self.root.after(0, lambda: self._schedule_toast_hide(12000))
             threading.Thread(target=_tts, daemon=True).start()
 
     def _animate_ring(self):
@@ -1185,6 +1196,13 @@ class CharanGlowingOrb:
 
         if self._handle_lifecycle_command(prompt):
             return
+
+        if not self._phone_mode:
+            perm_reply = autonomous_agent.handle_permission_reply(prompt)
+            if perm_reply:
+                _append_history_entry(prompt, perm_reply, source="permission")
+                self._notify(perm_reply, speak_aloud=True)
+                return
 
         self.state = "active"
         self._notify(f"You: {prompt}", speak_aloud=False)

@@ -5,16 +5,34 @@ import os
 import re
 import shutil
 import subprocess
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_orig_run = subprocess.run
+_orig_popen = subprocess.Popen
+
+def _silent_run(*args, **kwargs):
+    kwargs.setdefault("creationflags", _NO_WINDOW)
+    return _orig_run(*args, **kwargs)
+
+def _silent_popen(*args, **kwargs):
+    kwargs.setdefault("creationflags", _NO_WINDOW)
+    return _orig_popen(*args, **kwargs)
+
+subprocess.run = _silent_run
+subprocess.Popen = _silent_popen
+
 import threading
 import time
 import urllib.parse
 import webbrowser
+import mss
+import mss.tools
+
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
 import psutil
-from PIL import Image, ImageGrab
+
 
 try:
     from google import genai
@@ -112,19 +130,23 @@ _IGNORED_WINDOW_TITLES = {
 # Speech Synthesizer (TTS)
 # --------------------------------------------------------------------------------------
 def speak(text: str):
-    """Speaks text aloud cleanly using Windows built-in SAPI voice synthesizer."""
+    """Speaks text aloud cleanly using Windows built-in SAPI voice synthesizer without cutting off or reading symbols."""
     if not text:
         return
-    clean = (
-        str(text)
-        .replace('"', "'")
-        .replace("\n", " ")
-        .replace("`", "")
-        .replace("*", "")
-        .strip()
-    )
+
+    raw = str(text)
+    raw = re.sub(r"```[\s\S]*?```", " code block ", raw)
+    raw = re.sub(r"https?://\S+", " link ", raw)
+    raw = re.sub(r"[`*_#~>|\\\[\]{}^]+", " ", raw)
+    raw = raw.replace("_", " ").replace("/", " ").replace('"', "'")
+    clean = re.sub(r"\s+", " ", raw).strip()
+
     if not clean:
         return
+
+    # Scale timeout with text length (~14 chars/sec at Rate 1) so long answers never cut off mid-sentence
+    dynamic_timeout = max(25, min(180, (len(clean) // 10) + 15))
+
     with _speak_lock:
         try:
             ps_cmd = (
@@ -136,8 +158,9 @@ def speak(text: str):
             subprocess.run(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
                 capture_output=True,
-                timeout=18,
-                env=dict(os.environ, CHARAN_TTS_TEXT=clean[:650]),
+                timeout=dynamic_timeout,
+                creationflags=_NO_WINDOW,
+                env=dict(os.environ, CHARAN_TTS_TEXT=clean[:4000]),
             )
         except Exception as e:
             print(f"[TTS ERROR] {e}")
@@ -327,16 +350,16 @@ def analyze_screen(question: str = "What is currently on my screen?") -> str:
     if not api_key or genai is None or genai_types is None:
         return "Error: GEMINI_API_KEY is not configured for screen vision."
     try:
-        img = ImageGrab.grab()
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
+        with mss.mss() as sct:
+            shot = sct.grab(sct.monitors[1])
+            png_bytes = mss.tools.to_png(shot.rgb, shot.size)
         client = genai.Client(api_key=api_key)
         for model_id in ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"):
             try:
                 resp = client.models.generate_content(
                     model=model_id,
                     contents=[
-                        genai_types.Part.from_bytes(data=buf.getvalue(), mime_type="image/png"),
+                        genai_types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
                         question,
                     ],
                 )
@@ -358,8 +381,9 @@ def take_screenshot(filename: str = "") -> str:
     elif not filename.lower().endswith(".png"):
         filename += ".png"
     out_path = save_dir / filename
-    img = ImageGrab.grab()
-    img.save(out_path)
+    with mss.mss() as sct:
+        shot = sct.grab(sct.monitors[1])
+        mss.tools.to_png(shot.rgb, shot.size, output=str(out_path))
     return f"Screenshot saved to {out_path.name}."
 
 
